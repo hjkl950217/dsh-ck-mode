@@ -60,6 +60,7 @@ dsh plugin --profile <profile> add dsh-ck-mode
     includeSubagents: false
     continueAfterReport: true
     excerptChars: 400
+    extraInstructions: ''
 ```
 
 | 字段 | 默认 | 说明 |
@@ -71,6 +72,7 @@ dsh plugin --profile <profile> add dsh-ck-mode
 | `continueAfterReport` | `true` | 只写汇报就停住时是否补一次继续 |
 | `excerptChars` | `400` | 提醒里引用上次汇报的最大字数 |
 | `denialReason` | 内置文案 | 硬拦截时返回给模型的理由 |
+| `extraInstructions` | `''` | 追加在 CK 模式系统提示词之后的额外指令，不改源码即可加约束（如「思考时使用简体中文」） |
 
 ## 实现要点
 

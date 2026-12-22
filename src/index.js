@@ -53,6 +53,8 @@ const DEFAULTS = {
   continueAfterReport: true,
   /** 提醒里引用的上一次汇报最多保留多少字符。 */
   excerptChars: 400,
+  /** 额外的系统提示词指令，空串表示不追加。 */
+  extraInstructions: '',
 }
 
 /** 这些工具即使模型沉默也放行，拦下来只会挡住必要交互。 */
@@ -169,6 +171,7 @@ export function apply(ctx, config) {
   const continueAfterReport = readField(config, 'continueAfterReport', DEFAULTS.continueAfterReport) !== false
   const excerptChars = Math.max(40, Math.trunc(readField(config, 'excerptChars', DEFAULTS.excerptChars)))
   const denialReason = String(readField(config, 'denialReason', DEFAULT_DENIAL_REASON))
+  const extraInstructions = String(readField(config, 'extraInstructions', DEFAULTS.extraInstructions)).trim()
 
   /** @type {WeakMap<object, ReturnType<typeof createState>>} */
   const states = new WeakMap()
@@ -320,7 +323,7 @@ export function apply(ctx, config) {
   // 步边界：决定本步要不要提醒，并把提醒前置进进入该步的消息。
   // 提醒因此是一条真实的 user/message，用户能看见、会话日志能查到，
   // 并且必然出现在紧接着的那一次模型请求里。
-  ctx.on('agent/pre-step', async ({ agent, turn, step, messages }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, turn, step }, next) => {
     const decision = await next()
     if (!handled(agent)) return decision
     if (decision === undefined || decision.kind !== 'enter') return decision
@@ -334,13 +337,15 @@ export function apply(ctx, config) {
     if (state.reminderDecidedFor === step) {
       // 同一步已经注入过，不再重复。
       if (state.reminder === '') return decision
-      return { ...decision, messages: [...messages, userMessage(state.reminder, 'ck-progress')] }
+      return { ...decision, messages: [...decision.messages, userMessage(state.reminder, 'ck-progress')] }
     }
     state.reminderDecidedFor = step
     state.reminder = decideReminder(state)
     if (state.reminder !== '') recordReminder(agent, state.turn)
     if (state.reminder === '') return decision
-    return { ...decision, messages: [...messages, userMessage(state.reminder, 'ck-progress')] }
+    // 用 decision.messages 而不是入参 messages：更外层的 pre-step（如 tool-todo 的提醒）
+    // 已经往 decision.messages 追加过消息，这里不能把它们丢掉。
+    return { ...decision, messages: [...decision.messages, userMessage(state.reminder, 'ck-progress')] }
   })
 
   // 跟踪一步里模型的可见产出，但只在落库成 assistant/message 时才结算。
@@ -394,6 +399,18 @@ export function apply(ctx, config) {
     interpolate: false,
     text: () => '',
   })
+
+  // 配置项 extraInstructions：非空时作为 CK 模式系统提示词的一个 section 追加进去。
+  // section 注册在 CK 预设自己的 scope 里，只影响 CK 模式；
+  // 不改 src/cordis.patch.yml 的源码 persona，在 profile 里覆盖 ck-progress 行的 config 即可生效。
+  if (extraInstructions !== '') {
+    ctx.systemPrompt.section({
+      name: 'ck-progress:extra-instructions',
+      order: 100,
+      interpolate: false,
+      text: () => extraInstructions,
+    })
+  }
 
   // 汇报完不能就停住：模型只写了文字、没调工具时，本轮本来要结束。
   // 这里补一条 steering，内核会重新读 inbox，于是多跑一个 step。只补一次。

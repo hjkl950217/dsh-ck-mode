@@ -15,6 +15,7 @@ const { apply } = await import(new URL('../src/index.js', import.meta.url).href)
 function makeHarness(options = {}) {
   const handlers = new Map()
   const contexts = []
+  const sections = []
   const guards = []
   const ctx = {
     on(name, fn) {
@@ -22,7 +23,10 @@ function makeHarness(options = {}) {
       list.push(fn)
       handlers.set(name, list)
     },
-    systemPrompt: { context(def) { contexts.push(def) } },
+    systemPrompt: {
+      context(def) { contexts.push(def) },
+      section(def) { sections.push(def) },
+    },
     tools: { guard(fn) { guards.push(fn) } },
     inject(deps, fn) {
       if (deps.includes('dshGo') && options.dshGo !== undefined) fn({ ...ctx, dshGo: options.dshGo })
@@ -31,15 +35,18 @@ function makeHarness(options = {}) {
   const fire = (name, payload) => {
     for (const fn of handlers.get(name) ?? []) fn(payload)
   }
-  /** 跑一次 pre-step，返回内核最终会进入该步的 messages。 */
-  const preStep = async (agent, turn, step, extraMessages) => {
-    let decision = { kind: 'enter', messages: extraMessages ?? [] }
+  /**
+   * 跑一次 pre-step，返回内核最终会进入该步的 messages。
+   * `innerDecision` 可模拟更内层 listener 往 decision.messages 追加的消息（如 tool-todo 提醒）。
+   */
+  const preStep = async (agent, turn, step, extraMessages, innerDecision) => {
+    let decision = innerDecision ?? { kind: 'enter', messages: extraMessages ?? [] }
     for (const fn of handlers.get('agent/pre-step') ?? []) {
       decision = await fn({ agent, turn, step, messages: extraMessages ?? [] }, () => Promise.resolve(decision))
     }
     return decision
   }
-  return { ctx, contexts, guards, fire, preStep, handlers }
+  return { ctx, contexts, sections, guards, fire, preStep, handlers }
 }
 
 function makeAgent(id, origin) {
@@ -361,6 +368,34 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   await silentStep(h, agent, 1, 1)
   const d = await h.preStep(agent, 1, 2)
   check('无桥接时提醒照常', injected(d).includes('进度提醒'))
+}
+
+// ---- 19. 上游 pre-step 往 decision.messages 追加的消息不被丢弃 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s19')
+  await silentStep(h, agent, 1, 1)
+  const upstream = { id: 'todo-reminder-1', role: 'user', content: [{ type: 'text', text: 'todo reminder' }], source: { kind: 'todo-reminder' } }
+  const d = await h.preStep(agent, 1, 2, [], { kind: 'enter', messages: [upstream] })
+  const msgs = d.messages ?? []
+  check('保留上游追加的消息', msgs.some((m) => m.id === 'todo-reminder-1'), JSON.stringify(msgs.map((m) => m.id)))
+  check('同时注入 CK 提醒', msgs.some((m) => m.source?.kind === 'ck-progress'), JSON.stringify(msgs.map((m) => m.source?.kind)))
+}
+
+
+// ---- 20. extraInstructions 配置项：非空时注册为系统提示词 section，空时不注册 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { extraInstructions: '思考时使用简体中文' })
+  const extra = h.sections.find((s) => s.name === 'ck-progress:extra-instructions')
+  check('配置项注册了额外指令 section', extra !== undefined)
+  check('额外指令文本正确', extra?.text() === '思考时使用简体中文', String(extra?.text?.()))
+}
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  check('未配置时不注册额外指令 section', h.sections.every((s) => s.name !== 'ck-progress:extra-instructions'))
 }
 
 // ---- 输出 ----

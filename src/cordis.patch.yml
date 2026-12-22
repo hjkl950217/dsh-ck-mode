@@ -175,6 +175,8 @@
               includeSubagents: false
               continueAfterReport: true
               excerptChars: 400
+              # 额外的系统提示词指令，追加在 CK 模式提示词之后；空串表示不追加。
+              extraInstructions: ''
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-document
