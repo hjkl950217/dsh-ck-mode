@@ -32,8 +32,8 @@ function makeHarness(options = {}) {
       if (deps.includes('dshGo') && options.dshGo !== undefined) fn({ ...ctx, dshGo: options.dshGo })
     },
   }
-  const fire = (name, payload) => {
-    for (const fn of handlers.get(name) ?? []) fn(payload)
+  const fire = (name, ...payload) => {
+    for (const fn of handlers.get(name) ?? []) fn(...payload)
   }
   /**
    * 跑一次 pre-step，返回内核最终会进入该步的 messages。
@@ -397,6 +397,49 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   apply(h.ctx, {})
   check('未配置时不注册额外指令 section', h.sections.every((s) => s.name !== 'ck-progress:extra-instructions'))
 }
+
+// ---- 21. 清单陈旧提醒：未完成清单连续 todoRemindAfter 步不更新就提醒一次 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { todoRemindAfter: 2, remindAfter: 999 })
+  const agent = makeAgent('s21')
+  // 一次 todo/write 后，连续 2 个已提交的 assistant/message 步。
+  const commit = () => h.fire('session/event', agent.session, { type: 'assistant/message', data: {} })
+  h.fire('session/event', agent.session, { type: 'todo/write', data: { todos: [{ content: 'a', status: 'in_progress' }, { content: 'b', status: 'pending' }] } })
+  await silentStep(h, agent, 1, 1); commit()
+  await silentStep(h, agent, 1, 2); commit()
+  const d3 = await h.preStep(agent, 1, 3)
+  const reminder = d3.messages.find((m) => m.source?.kind === 'ck-todo-reminder')
+  check('未完成清单连续 2 步未更新后注入清单提醒', reminder !== undefined, JSON.stringify(d3.messages.map((m) => m.source?.kind)))
+  check('清单提醒文本要求整份重发', (reminder?.content?.[0]?.text ?? '').includes('完整数组'))
+  // 同一步重入：内层只返回基础 decision，CK 要把本步已注入的清单提醒重放一次，且只一次。
+  const H = h.handlers.get('agent/pre-step')
+  const replay = await H[0]({ agent, turn: 1, step: 3, messages: [] }, () => Promise.resolve({ kind: 'enter', messages: [] }))
+  const count = (replay.messages ?? []).filter((m) => m.source?.kind === 'ck-todo-reminder').length
+  check('同一步重入重放清单提醒一次', count === 1, String(count))
+}
+{
+  const h = makeHarness()
+  apply(h.ctx, { todoRemindAfter: 2, remindAfter: 999 })
+  const agent = makeAgent('s21b')
+  h.fire('session/event', agent.session, { type: 'todo/write', data: { todos: [{ content: 'a', status: 'completed' }] } })
+  await silentStep(h, agent, 1, 1)
+  const d2 = await h.preStep(agent, 1, 2)
+  check('全部完成时不提醒清单', !(d2.messages ?? []).some((m) => m.source?.kind === 'ck-todo-reminder'))
+}
+{
+  const h = makeHarness()
+  apply(h.ctx, { todoRemindAfter: 2, remindAfter: 999 })
+  const agent = makeAgent('s21c')
+  h.fire('session/event', agent.session, { type: 'todo/write', data: { todos: [{ content: 'a', status: 'in_progress' }] } })
+  await silentStep(h, agent, 1, 1)
+  // 中途更新一次清单，计数清零。
+  h.fire('session/event', agent.session, { type: 'todo/write', data: { todos: [{ content: 'a', status: 'in_progress' }] } })
+  await silentStep(h, agent, 1, 2)
+  const d3 = await h.preStep(agent, 1, 3)
+  check('中途更新清单后计数清零，重新累计', !(d3.messages ?? []).some((m) => m.source?.kind === 'ck-todo-reminder'))
+}
+
 
 // ---- 输出 ----
 const failed = results.filter((r) => !r.ok)

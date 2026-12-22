@@ -1,7 +1,7 @@
 # CK 模式：在 PTC 的工具调用方式上，补上“边做边汇报”的机制。
 # 预设清单由 ptc.patch.yml 复制而来，差异只有三处：
 #   1. persona 前缀加入进度汇报协议、按耗时分档的工作约定、可核对的验收要求；
-#   2. tool-todo 打开“清单长时间不更新就提醒”的开关；
+#   2. tool-todo 的官方提醒在 PTC 根下不触发，清单陈旧提醒由 ck-progress 的 todoRemindAfter 实现；
 #   3. 追加 ck-progress 插件（可见提醒 + 汇报后继续 + 可选硬拦截）。
 #
 # 第二版（2026-12-21）三条机制改动：
@@ -152,10 +152,10 @@
             name: '@deepseek-ai/dsh-tool-todo'
             config:
               allowParallelInProgress: true
+              # 官方清单提醒在 PTC 根下查不到 todo_write 工具（tools.get 只返回 run_code），
+              # 永远不触发；CK 的清单陈旧提醒改由 ck-progress 自己实现（todoRemindAfter）。
               reminder:
-                enabled: true
-                intervalSteps: 5
-                maxReminderChars: 16384
+                enabled: false
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
@@ -175,6 +175,8 @@
               includeSubagents: false
               continueAfterReport: true
               excerptChars: 400
+              # 清单有未完成项且连续多少步没更新就提醒；0 表示关闭。
+              todoRemindAfter: 5
               # 额外的系统提示词指令，追加在 CK 模式提示词之后；空串表示不追加。
               extraInstructions: ''
           - id: present

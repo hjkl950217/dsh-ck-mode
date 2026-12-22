@@ -12,6 +12,7 @@ DeepSeek Harness（DSH）的「CK 模式」：一个会话模式（agent preset�
 - **只讲新增进展**：提醒里带上一次汇报的节选（最多 400 字），要求不重复已经说过的内容。
 - **汇报完继续做**：模型只写汇报、没调工具时，在轮末补一次继续，只补一次。
 - **工作约定**：按耗时分档、意图不清先问、完成前可核对验收、任务清单随进度更新。
+- **清单陈旧提醒**：清单有未完成项、连续多步没更新时，提醒模型整份重发清单（PTC 根下官方 `tool-todo` 提醒查不到 `todo_write` 工具，所以由 CK 自己实现）。
 - **可选硬拦截**：连续沉默超过阈值时直接拒绝模型本次直接发起的工具调用（默认关闭）。
 
 ## 安装
@@ -60,6 +61,7 @@ dsh plugin --profile <profile> add dsh-ck-mode
     includeSubagents: false
     continueAfterReport: true
     excerptChars: 400
+    todoRemindAfter: 5
     extraInstructions: ''
 ```
 
@@ -72,6 +74,7 @@ dsh plugin --profile <profile> add dsh-ck-mode
 | `continueAfterReport` | `true` | 只写汇报就停住时是否补一次继续 |
 | `excerptChars` | `400` | 提醒里引用上次汇报的最大字数 |
 | `denialReason` | 内置文案 | 硬拦截时返回给模型的理由 |
+| `todoRemindAfter` | `5` | 清单有未完成项且连续多少步没更新就提醒；`0` 表示关闭 |
 | `extraInstructions` | `''` | 追加在 CK 模式系统提示词之后的额外指令，不改源码即可加约束（如「思考时使用简体中文」） |
 
 ## 实现要点
@@ -80,6 +83,8 @@ dsh plugin --profile <profile> add dsh-ck-mode
 - 插件 `ck-progress` 只使用 Node 内置模块，没有运行时依赖。
 - 状态按 Agent 保存在 WeakMap 里，同一个模式的会话共享同一个插件实例。
 - 子代理会话默认不提醒：子代理的产出由父代理转述。
+- **pre-step 基于 `decision.messages` 追加**，不用入参 `messages` 重组：更内层（或 `prepend`）的 listener 往 `decision.messages` 追加的消息（如运行时环境快照）不会被丢掉。
+- 插件只用 Node 内置模块，不静态导入宿主包。
 - 提醒进入会话历史后，后续每个请求都会带上它（约 200-300 token）；默认 `remindAfter: 3` 且 `repeatInterval: 0` 控制成本。
 
 ## 开发与测试
@@ -90,7 +95,7 @@ dsh plugin --profile <profile> add dsh-ck-mode
 node test/ck-progress-selftest.mjs
 ```
 
-覆盖 40 项检查：可见提醒注入、沉默计数、中断与失败重试不计、累积节奏、重复间隔、上次汇报节选、续跑一次、子代理过滤、volatile 配置、硬拦截与豁免、同一步不重复注入，以及 dsh-go 回合尾注的注册、计数与取消订阅等。
+覆盖 50 项检查：可见提醒注入、沉默计数、中断与失败重试不计、累积节奏、重复间隔、上次汇报节选、续跑一次、子代理过滤、volatile 配置、硬拦截与豁免、同一步不重复注入与重入重放、清单陈旧提醒、`extraInstructions` 配置，以及 dsh-go 回合尾注的注册、计数与取消订阅等。
 
 ## 目录结构
 

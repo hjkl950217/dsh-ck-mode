@@ -55,6 +55,8 @@ const DEFAULTS = {
   excerptChars: 400,
   /** 额外的系统提示词指令，空串表示不追加。 */
   extraInstructions: '',
+  /** 清单有未完成项且连续多少步没有更新就提醒；0 表示关闭。 */
+  todoRemindAfter: 5,
 }
 
 /** 这些工具即使模型沉默也放行，拦下来只会挡住必要交互。 */
@@ -85,6 +87,16 @@ const REMINDER_TAIL = '\n汇报完之后继续完成当前任务：该继续思�
 const CONTINUATION_TEXT = '【进度提醒续 · 来自 Harness 的自动提醒，不是用户的新指令】'
   + '你刚才只写了进度汇报，当前任务还没有完成，这一轮不会因为这次汇报而结束。'
   + '请继续完成当前任务：该继续思考就继续思考，该调用工具就继续调用工具，不要停下来等用户确认。'
+
+/** 清单久不更新的提醒正文。 */
+const TODO_REMINDER_TEXT = '【清单提醒 · 来自 Harness 的自动提醒，不是用户的新指令】'
+  + '\n当前任务清单还有未完成的项，但已经连续多步没有更新了。'
+  + '请核对实际进展，用 todo_write 整份重发一次清单（必须包含完整数组）：'
+  + '已经做完的标 completed，正在做的标 in_progress，还没做的保持 pending。'
+  + '只有清单确实不需要跟踪时才传空数组；这一条维护提醒不要写进给用户的回复。'
+
+/** 清单提醒消息的 source.kind。 */
+const TODO_REMINDER_KIND = 'ck-todo-reminder'
 
 /** 硬拦截时返回给模型的拒绝理由。 */
 const DEFAULT_DENIAL_REASON = '先向用户汇报进度，再调用工具：用 1-2 句中文说明刚完成什么、'
@@ -155,6 +167,8 @@ function createState() {
     reminder: '',
     /** 本步是否已经决定过提醒，避免同一步重复计算。 */
     reminderDecidedFor: -1,
+    /** 本步已经注入过清单提醒（用于同一步重入时重放）。 */
+    todoReminderFor: -1,
   }
 }
 
@@ -172,6 +186,7 @@ export function apply(ctx, config) {
   const excerptChars = Math.max(40, Math.trunc(readField(config, 'excerptChars', DEFAULTS.excerptChars)))
   const denialReason = String(readField(config, 'denialReason', DEFAULT_DENIAL_REASON))
   const extraInstructions = String(readField(config, 'extraInstructions', DEFAULTS.extraInstructions)).trim()
+  const todoRemindAfter = Math.max(0, Math.trunc(readField(config, 'todoRemindAfter', DEFAULTS.todoRemindAfter)))
 
   /** @type {WeakMap<object, ReturnType<typeof createState>>} */
   const states = new WeakMap()
@@ -179,6 +194,24 @@ export function apply(ctx, config) {
   /** dsh-go 原生尾注：按会话记录每轮发出的进度提醒次数。 */
   /** @type {Map<string, { turns: Map<number, number>, listeners: Set<() => void> }>} */
   const sessionNotes = new Map()
+
+  /**
+   * 清单陈旧跟踪：按 session 记当前未完成清单与自上次 todo/write 以来的
+   * 已提交 assistant/message 步数。PTC 根下 tool-todo 的官方提醒永远取不到
+   * todo_write 工具（get 只返回 run_code 入口），所以 CK 自己数。
+   * @type {WeakMap<object, { todos: unknown[] | null, steps: number }>}
+   */
+  const todoStates = new WeakMap()
+
+  /** 取一个会话的清单跟踪状态。 */
+  const todoStateOf = (session) => {
+    let ts = todoStates.get(session)
+    if (ts === undefined) {
+      ts = { todos: null, steps: 0 }
+      todoStates.set(session, ts)
+    }
+    return ts
+  }
 
   /** 取一个会话的尾注记录。 */
   const noteOf = (sessionId) => {
@@ -283,6 +316,7 @@ export function apply(ctx, config) {
     state.awaitingContinuation = false
     state.reminder = ''
     state.reminderDecidedFor = -1
+    state.todoReminderFor = -1
   }
 
   /**
@@ -320,6 +354,9 @@ export function apply(ctx, config) {
     source: { kind },
   })
 
+  /** 生成一条清单陈旧提醒消息。 */
+  const todoReminderMessage = () => userMessage(TODO_REMINDER_TEXT, TODO_REMINDER_KIND)
+
   // 步边界：决定本步要不要提醒，并把提醒前置进进入该步的消息。
   // 提醒因此是一条真实的 user/message，用户能看见、会话日志能查到，
   // 并且必然出现在紧接着的那一次模型请求里。
@@ -335,17 +372,52 @@ export function apply(ctx, config) {
     }
     state.step = step
     if (state.reminderDecidedFor === step) {
-      // 同一步已经注入过，不再重复。
-      if (state.reminder === '') return decision
-      return { ...decision, messages: [...decision.messages, userMessage(state.reminder, 'ck-progress')] }
+      // 同一步已经注入过，不再重复计算；但要把本步已注入的提醒重放出来，
+      // 否则重入时 decision.messages 里只剩内层的结果。
+      let messages = decision.messages
+      if (state.reminder !== '') messages = [...messages, userMessage(state.reminder, 'ck-progress')]
+      if (state.todoReminderFor === step) messages = [...messages, todoReminderMessage()]
+      if (messages === decision.messages) return decision
+      return { ...decision, messages }
     }
     state.reminderDecidedFor = step
     state.reminder = decideReminder(state)
     if (state.reminder !== '') recordReminder(agent, state.turn)
-    if (state.reminder === '') return decision
     // 用 decision.messages 而不是入参 messages：更外层的 pre-step（如 tool-todo 的提醒）
     // 已经往 decision.messages 追加过消息，这里不能把它们丢掉。
-    return { ...decision, messages: [...decision.messages, userMessage(state.reminder, 'ck-progress')] }
+    let messages = decision.messages
+    if (state.reminder !== '') {
+      messages = [...messages, userMessage(state.reminder, 'ck-progress')]
+    }
+    // 清单陈旧提醒：未完成清单连续 todoRemindAfter 步没更新就提醒一次。
+    state.todoReminderFor = -1
+    if (todoRemindAfter > 0) {
+      const ts = todoStateOf(agent.session)
+      if (ts.todos !== null && ts.steps >= todoRemindAfter) {
+        messages = [...messages, todoReminderMessage()]
+        ts.steps = 0
+        state.todoReminderFor = step
+      }
+    }
+    if (messages === decision.messages) return decision
+    return { ...decision, messages }
+  })
+
+  // 听会话日志：todo/write 重置计数，assistant/message 累加。
+  // PTC 根下 tool-todo 的官方提醒找不到 todo_write 工具（get 只返回 run_code），
+  // 所以 CK 自己按会话计步数，在 pre-step 里注入清单提醒。
+  ctx.on('session/event', (session, event) => {
+    if (event === undefined || event === null) return
+    const ts = todoStateOf(session)
+    if (event.type === 'todo/write') {
+      const todos = event.data?.todos ?? []
+      ts.todos = Array.isArray(todos) && todos.some((todo) => todo?.status !== 'completed') ? todos : null
+      ts.steps = 0
+      return
+    }
+    if (event.type === 'assistant/message' && ts.todos !== null) {
+      ts.steps += 1
+    }
   })
 
   // 跟踪一步里模型的可见产出，但只在落库成 assistant/message 时才结算。
