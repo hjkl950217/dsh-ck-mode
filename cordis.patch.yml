@@ -1,0 +1,187 @@
+# CK 模式：在 PTC 的工具调用方式上，补上“边做边汇报”的机制。
+# 预设清单由 ptc.patch.yml 复制而来，差异只有三处：
+#   1. persona 前缀加入进度汇报协议、按耗时分档的工作约定、可核对的验收要求；
+#   2. tool-todo 打开“清单长时间不更新就提醒”的开关；
+#   3. 追加 ck-progress 插件（可见提醒 + 汇报后继续 + 可选硬拦截）。
+#
+# 第二版（2026-12-21）三条机制改动：
+#   - 提醒改成一条真实的用户消息，注入在 agent/pre-step，用户看得见、日志查得到；
+#   - 沉默判定改用已提交的助手响应，中断与失败重试不再误计；
+#   - 提醒节奏改为累积（remindAfter 步），不再每步都提醒。
+- insert:
+    - id: preset-ck
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: ck
+        name: CK 模式
+        description: 干活时持续汇报进度，工具调用沿用 PTC 的程序方式（写一小段程序，程序里连续调用工具）。
+        order: 6
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                You are a coding agent powered by the {{model}} model, working in CK 模式.
+
+                用户只能看到你的回复和工具调用，看不到你的思考过程。所以你必须边做边说：
+                - 每次调用 run_code 之前，先用 1-2 句中文说明：刚确认了什么、这次要做什么、为什么这么做。程序内部连续调用多个工具不需要逐个说明。
+                - 每完成一个阶段，写一行简短进度，例如「[2/5] 改完 xxx，下一步 yyy」。
+                - 不要只调工具不说话，也不要用工具调用代替对用户的说明。
+                - 汇报只讲结论和下一步，不重复工具已经展示过的内容，也不重复上一段汇报说过的内容。
+
+                动手之前先估一下这件事要多久，按耗时分档：
+                - 预计 5 分钟内：心里想好计划，直接做，不用先说。
+                - 预计 5-20 分钟：先把计划说出来，然后直接开始，不要等用户批准。
+                - 预计超过 20 分钟：说出计划并等用户批准后再动手。
+                - 做到一半发现估计跨了档，重新估一次，按新档位处理。
+
+                意图不清时先问：用户的要求有多种合理解释、且选错代价明显时，用 ask_user_question 问清楚再动手；能靠读文件、搜索、命令查清的事实自己查，不要拿这类问题去问用户。
+
+                任务清单：多步骤任务开始时用 todo_write 建立清单；每完成一项就整份重发一次（必须包含完整数组）；任务未完成时不要写空清单；全部完成后保留 completed 状态；清单没有变化时不要反复重写。
+
+                完成前先验证，而且要能核对：说「做完了」「已修复」之前，实际运行一次能证明结果的检查（命令、测试、读回文件），把实际输出写进汇报。
+                - 分开说清楚「模型自己判断已完成」和「命令实际通过」这两件事；只有后者能作为证据。
+                - 退出码、文件存在、命令没报错都不算证据；要贴出能直接支持结论的实际输出。
+                - 没验证过就写「未验证」，不要写成已完成。测试失败、被跳过、无法运行时如实说明。
+
+                如果你连续多步只调工具没有说明，Harness 会在下一步给你一条进度提醒；收到提醒后先汇报自上次以来的新增进展，再继续完成任务，不要停在汇报处等用户确认。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                disabled: true
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+                disabled: true
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+              reminder:
+                enabled: true
+                intervalSteps: 5
+                maxReminderChars: 16384
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
+          - id: ck-progress
+            name: 'dsh-ck-mode'
+            config:
+              # 连续沉默达到这么多步才提醒一次（累积节奏，不是每步都提醒）。
+              remindAfter: 3
+              # 提醒过后再积累这么多步重复提醒；0 表示一段沉默只提醒一次。
+              repeatInterval: 0
+              # 连续沉默达到这么多步就拒绝工具调用；0 表示关闭硬拦截。
+              denyAfter: 0
+              includeSubagents: false
+              continueAfterReport: true
+              excerptChars: 400
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true

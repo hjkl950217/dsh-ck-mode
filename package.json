@@ -1,0 +1,47 @@
+{
+  "name": "dsh-ck-mode",
+  "version": "1.0.0",
+  "description": "CK 模式：DeepSeek Harness 的会话模式，让模型干活时持续汇报进度，工具调用沿用 PTC 的程序方式。",
+  "license": "MIT",
+  "author": "长空X",
+  "homepage": "https://github.com/hjkl950217/dsh-ck-mode#readme",
+  "bugs": {
+    "url": "https://github.com/hjkl950217/dsh-ck-mode/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hjkl950217/dsh-ck-mode.git"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "agent-preset",
+    "ptc",
+    "progress"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/ck-progress-selftest.mjs"
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

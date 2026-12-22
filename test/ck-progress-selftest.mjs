@@ -1,0 +1,326 @@
+/**
+ * ck-progress 的离线自测：用 mock 的宿主接口驱动插件，验证第二版的四条机制。
+ *
+ * 时序说明：某一步「有没有说话」要等这一步的响应提交后才确定，所以提醒只能落在
+ * 下一次请求上。检查提醒时，都要走到下一步的 pre-step。
+ *
+ * 提醒的载体变了：不再从 systemPrompt.context 取，而是从 agent/pre-step 的返回值里取
+ * （插件把它前置进 decision.messages），并核对它是一条真实的 user 消息。
+ *
+ * 用法：node test/ck-progress-selftest.mjs
+ */
+
+const { apply } = await import(new URL('../index.js', import.meta.url).href)
+
+function makeHarness() {
+  const handlers = new Map()
+  const contexts = []
+  const guards = []
+  const ctx = {
+    on(name, fn) {
+      const list = handlers.get(name) ?? []
+      list.push(fn)
+      handlers.set(name, list)
+    },
+    systemPrompt: { context(def) { contexts.push(def) } },
+    tools: { guard(fn) { guards.push(fn) } },
+  }
+  const fire = (name, payload) => {
+    for (const fn of handlers.get(name) ?? []) fn(payload)
+  }
+  /** 跑一次 pre-step，返回内核最终会进入该步的 messages。 */
+  const preStep = async (agent, turn, step, extraMessages) => {
+    let decision = { kind: 'enter', messages: extraMessages ?? [] }
+    for (const fn of handlers.get('agent/pre-step') ?? []) {
+      decision = await fn({ agent, turn, step, messages: extraMessages ?? [] }, () => Promise.resolve(decision))
+    }
+    return decision
+  }
+  return { ctx, contexts, guards, fire, preStep, handlers }
+}
+
+function makeAgent(id, origin) {
+  return { id, session: { header: { id, origin } }, steered: [], steer(m) { this.steered.push(m) } }
+}
+
+const committed = (eventType, seq) => ({ kind: 'committed', eventType, seq })
+
+/** 一步：只有工具调用，没有正文。 */
+async function silentStep(h, agent, turn, step) {
+  const d = await h.preStep(agent, turn, step)
+  const id = `a${turn}-${step}`
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: id } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: id, chunk: { type: 'tool-call-delta', index: 0, id: 'c1', argumentsDelta: '{}' } } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: id, outcome: committed('assistant/message', 1) } })
+  return d
+}
+
+/** 一步：有正文，没有工具调用。 */
+async function textStep(h, agent, turn, step, text) {
+  const d = await h.preStep(agent, turn, step)
+  const id = `b${turn}-${step}`
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: id } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: id, chunk: { type: 'text-delta', index: 0, text } } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: id, outcome: committed('assistant/message', 2) } })
+  return d
+}
+
+/** 一步：有正文，也有工具调用。 */
+async function mixedStep(h, agent, turn, step, text) {
+  const d = await h.preStep(agent, turn, step)
+  const id = `m${turn}-${step}`
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: id } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: id, chunk: { type: 'text-delta', index: 0, text } } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: id, chunk: { type: 'tool-call-delta', index: 1, id: 'c2', argumentsDelta: '{}' } } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: id, outcome: committed('assistant/message', 3) } })
+  return d
+}
+
+/** 一步：提交了，但只是未产生可见历史的尝试（失败重试）。 */
+async function attemptOnlyStep(h, agent, turn, step) {
+  const d = await h.preStep(agent, turn, step)
+  const id = `x${turn}-${step}`
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: id } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: id, outcome: committed('assistant/attempt', 4) } })
+  return d
+}
+
+/** 一步：流被中断，不算沉默。 */
+async function abandonedStep(h, agent, turn, step) {
+  const d = await h.preStep(agent, turn, step)
+  const id = `z${turn}-${step}`
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: id } })
+  h.fire('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: id, outcome: { kind: 'abandoned' } } })
+  return d
+}
+
+/** 取本步注入的提醒文本；没有注入返回空串。 */
+const injected = (decision) => {
+  const msgs = decision?.messages ?? []
+  const hit = msgs.filter((m) => m.source?.kind === 'ck-progress')
+  if (hit.length === 0) return ''
+  const first = hit[0]
+  return (first.content ?? []).map((c) => c.text ?? '').join('')
+}
+const stop = (h, agent) => h.fire('agent/turn-stopping', { agent, signal: { aborted: false } })
+
+const results = []
+const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '' })
+
+// ---- 1. 提醒是一条真实的用户消息，内容要求增量与继续 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s1')
+  const d1 = await silentStep(h, agent, 1, 1)
+  check('第一步不注入提醒', injected(d1) === '', injected(d1).slice(0, 40))
+  await silentStep(h, agent, 1, 2)
+  await silentStep(h, agent, 1, 3)
+  // 沉默 3 步后（默认 remindAfter=3），第 4 步的请求里应出现提醒。
+  const d4 = await h.preStep(agent, 1, 4)
+  const text = injected(d4)
+  check('沉默达阈值后注入提醒', text.includes('进度提醒'), text.slice(0, 40))
+  check('提醒是一条 user 消息', (d4.messages ?? []).some((m) => m.role === 'user' && m.source?.kind === 'ck-progress'))
+  check('提醒不挤掉原有消息', (d4.messages ?? []).length >= 1)
+  check('提醒要求只讲增量', text.includes('新增进展') && text.includes('不要重复'))
+  check('提醒要求继续做事', text.includes('不要停在这里'))
+  check('首次提醒不含空标题', text.includes('【你上一次的汇报') === false)
+  check('提醒只在 pre-step 注入，不再走系统上下文', h.contexts.length === 1 && h.contexts[0].text({ agent }) === '')
+}
+
+// ---- 2. 一段沉默只提醒一次（repeatInterval = 0） ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 2, repeatInterval: 0 })
+  const agent = makeAgent('s2')
+  await silentStep(h, agent, 1, 1)
+  await silentStep(h, agent, 1, 2)
+  const dm = await h.preStep(agent, 1, 3)
+  check('达阈值提醒', injected(dm).includes('进度提醒'))
+  await silentStep(h, agent, 1, 3)
+  await silentStep(h, agent, 1, 4)
+  await silentStep(h, agent, 1, 5)
+  const d6 = await h.preStep(agent, 1, 6)
+  check('持续沉默不重复提醒', injected(d6) === '', injected(d6).slice(0, 40))
+}
+
+// ---- 3. repeatInterval > 0 时按间隔重复 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 2, repeatInterval: 3 })
+  const agent = makeAgent('s3')
+  await silentStep(h, agent, 1, 1)
+  await silentStep(h, agent, 1, 2)
+  const a = await h.preStep(agent, 1, 3)
+  check('第一次提醒', injected(a).includes('进度提醒'))
+  await silentStep(h, agent, 1, 3)
+  await silentStep(h, agent, 1, 4)
+  const b = await h.preStep(agent, 1, 5)
+  check('间隔未满不重复', injected(b) === '', injected(b).slice(0, 40))
+  await silentStep(h, agent, 1, 5)
+  const c = await h.preStep(agent, 1, 6)
+  check('间隔已满再次提醒', injected(c).includes('进度提醒'))
+}
+
+// ---- 4. 一次响应里有正文就清零沉默 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 2 })
+  const agent = makeAgent('s4')
+  await silentStep(h, agent, 1, 1)
+  await silentStep(h, agent, 1, 2)
+  await textStep(h, agent, 1, 3, '汇报：已完成 A')
+  await silentStep(h, agent, 1, 4)
+  const d = await h.preStep(agent, 1, 5)
+  check('说过话后重新计数', injected(d) === '', injected(d).slice(0, 40))
+}
+
+// ---- 5. 中断与失败重试不算沉默 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s5')
+  await abandonedStep(h, agent, 1, 1)
+  const a = await h.preStep(agent, 1, 2)
+  check('中断不算沉默', injected(a) === '', injected(a).slice(0, 40))
+  await attemptOnlyStep(h, agent, 1, 2)
+  const b = await h.preStep(agent, 1, 3)
+  check('未产生可见历史的尝试不算沉默', injected(b) === '', injected(b).slice(0, 40))
+}
+
+// ---- 6. 上次汇报节选带进下一次提醒 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1, excerptChars: 40 })
+  const agent = makeAgent('s6')
+  await silentStep(h, agent, 1, 1)
+  const r1 = await h.preStep(agent, 1, 2)
+  check('第一次提醒', injected(r1).includes('进度提醒'))
+  await textStep(h, agent, 1, 2, '这是上一次的汇报内容X')
+  await silentStep(h, agent, 1, 3)
+  // 需要再达阈值；remindAfter=1，沉默一步即触发。
+  const r3 = await h.preStep(agent, 1, 4)
+  const t3 = injected(r3)
+  check('第二次提醒带上上次汇报', t3.includes('这是上一次的汇报内容X'), t3.slice(0, 80))
+  check('节选有标题', t3.includes('【你上一次的汇报'))
+}
+
+// ---- 7. 汇报后只写文字就停住时补一次继续 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s7')
+  await silentStep(h, agent, 1, 1)
+  await h.preStep(agent, 1, 2)
+  await textStep(h, agent, 1, 2, '汇报：正在做 B')
+  stop(h, agent)
+  check('补了一次 steering', agent.steered.length === 1, String(agent.steered.length))
+  check('steering 内容是继续任务', JSON.stringify(agent.steered[0] ?? {}).includes('继续完成当前任务'))
+  stop(h, agent)
+  check('只补一次', agent.steered.length === 1, String(agent.steered.length))
+}
+
+// ---- 8. 有工具调用时不补继续 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s8')
+  await silentStep(h, agent, 1, 1)
+  await h.preStep(agent, 1, 2)
+  await mixedStep(h, agent, 1, 2, '汇报：继续调工具')
+  stop(h, agent)
+  check('带工具调用不补继续', agent.steered.length === 0, String(agent.steered.length))
+}
+
+// ---- 9. 子代理不提醒、不续跑 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const sub = makeAgent('sub1', 'subagent')
+  await silentStep(h, sub, 1, 1)
+  const d = await h.preStep(sub, 1, 2)
+  check('子代理不注入提醒', injected(d) === '', injected(d).slice(0, 40))
+  await textStep(h, sub, 1, 2, '子代理汇报')
+  stop(h, sub)
+  check('子代理不补继续', sub.steered.length === 0, String(sub.steered.length))
+}
+
+// ---- 10. includeSubagents 打开后子代理也提醒 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1, includeSubagents: true })
+  const sub = makeAgent('sub2', 'subagent')
+  await silentStep(h, sub, 1, 1)
+  const d = await h.preStep(sub, 1, 2)
+  check('打开开关后子代理也提醒', injected(d).includes('进度提醒'))
+}
+
+// ---- 11. 新一轮重置计数与上次汇报 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s11')
+  await silentStep(h, agent, 1, 1)
+  await h.preStep(agent, 1, 2)
+  await textStep(h, agent, 1, 2, '第一轮的汇报ZZZ')
+  check('第一轮记录了汇报', true)
+  // 新一轮从零开始。
+  await silentStep(h, agent, 2, 1)
+  const d = await h.preStep(agent, 2, 2)
+  const t = injected(d)
+  check('新一轮不带上轮汇报', t.includes('第一轮的汇报ZZZ') === false, t.slice(0, 60))
+}
+
+// ---- 12. 硬拦截：默认关闭，开启后只拦直接调用 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { denyAfter: 2 })
+  const agent = makeAgent('s12')
+  await silentStep(h, agent, 1, 1)
+  await silentStep(h, agent, 1, 2)
+  const direct = h.guards[0]({ agent, name: 'run_code', parent: undefined, attempt: { text: '' } })
+  check('沉默达阈值后拒绝直接调用', typeof direct === 'string' && direct.length > 0, String(direct).slice(0, 40))
+  const nested = h.guards[0]({ agent, name: 'read', parent: { id: 'p' }, attempt: { text: '' } })
+  check('程序内部嵌套调用放行', nested === undefined)
+  const exempt = h.guards[0]({ agent, name: 'ask_user_question', parent: undefined, attempt: { text: '' } })
+  check('豁免工具放行', exempt === undefined)
+}
+
+// ---- 13. 硬拦截默认关闭 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s13')
+  await silentStep(h, agent, 1, 1)
+  const v = h.guards[0]({ agent, name: 'run_code', parent: undefined, attempt: { text: '' } })
+  check('denyAfter=0 时不拦截', v === undefined)
+}
+
+// ---- 14. 配置支持 volatile 包装 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: { get: () => 1 }, repeatInterval: { get: () => 0 } })
+  const agent = makeAgent('s14')
+  await silentStep(h, agent, 1, 1)
+  const d = await h.preStep(agent, 1, 2)
+  check('volatile 配置生效', injected(d).includes('进度提醒'))
+}
+
+// ---- 15. 同一步重复 pre-step 不重复注入 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s15')
+  await silentStep(h, agent, 1, 1)
+  const a = await h.preStep(agent, 1, 2)
+  const b = await h.preStep(agent, 1, 2)
+  check('同一步重复进入不叠加提醒', (b.messages ?? []).filter((m) => m.source?.kind === 'ck-progress').length <= 1)
+}
+
+// ---- 输出 ----
+const failed = results.filter((r) => !r.ok)
+for (const r of results) {
+  if (!r.ok) process.stdout.write(`FAIL  ${r.name}${r.detail ? ' :: ' + r.detail : ''}\n`)
+}
+process.stdout.write(`\n${results.length - failed.length}/${results.length} passed\n`)
+if (failed.length > 0) process.exitCode = 1

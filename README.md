@@ -1,1 +1,94 @@
 # dsh-ck-mode
+
+DeepSeek Harness（DSH）的「CK 模式」：一个会话模式（agent preset），让模型干活时持续向用户汇报进度，工具调用沿用 PTC 的程序方式（模型写一小段程序，在程序里连续调用多个工具）。
+
+## 它做什么
+
+模型连续调用工具时容易闷头干活，用户看不到进展。CK 模式在提示词和代码两层补上汇报机制：
+
+- **边做边说**：每次调用 `run_code` 前先用 1-2 句中文说明刚确认了什么、这次要做什么；程序内部连续调用不必逐个说。
+- **看得见的提醒**：连续沉默达到阈值后，在 `agent/pre-step` 注入一条真实的用户消息（进度提醒），对话里看得到，会话日志也查得到。
+- **只认已提交的响应**：沉默判定只看落库成 `assistant/message` 的响应；中断和失败重试不计。
+- **只讲新增进展**：提醒里带上一次汇报的节选（最多 400 字），要求不重复已经说过的内容。
+- **汇报完继续做**：模型只写汇报、没调工具时，在轮末补一次继续，只补一次。
+- **工作约定**：按耗时分档、意图不清先问、完成前可核对验收、任务清单随进度更新。
+- **可选硬拦截**：连续沉默超过阈值时直接拒绝模型本次直接发起的工具调用（默认关闭）。
+
+## 安装
+
+在 DSH 的插件页面添加：
+
+```
+github:hjkl950217/dsh-ck-mode
+```
+
+或命令行：
+
+```bash
+dsh plugin --profile <profile> add github:hjkl950217/dsh-ck-mode
+```
+
+安装后重启 DSH，新建会话，在模式选择器里选「CK 模式」。
+
+要求：DSH `^0.3.0-rc.4`，Node.js `>=20`。
+
+## 配置
+
+在 profile 的 `cordis.patch.yml` 里覆盖 `ck-progress` 行：
+
+```yaml
+- id: ck-progress
+  name: dsh-ck-mode
+  config:
+    remindAfter: 3
+    repeatInterval: 0
+    denyAfter: 0
+    includeSubagents: false
+    continueAfterReport: true
+    excerptChars: 400
+```
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `remindAfter` | `3` | 连续沉默多少步后提醒 |
+| `repeatInterval` | `0` | 提醒后再积累多少步重复；`0` 表示一段沉默只提醒一次 |
+| `denyAfter` | `0` | 连续沉默多少步后拒绝直接工具调用；`0` 表示关闭 |
+| `includeSubagents` | `false` | 是否也提醒子代理会话 |
+| `continueAfterReport` | `true` | 只写汇报就停住时是否补一次继续 |
+| `excerptChars` | `400` | 提醒里引用上次汇报的最大字数 |
+| `denialReason` | 内置文案 | 硬拦截时返回给模型的理由 |
+
+## 实现要点
+
+- 只新增预设 `ck`（名称「CK 模式」），不改官方预设。
+- 插件 `ck-progress` 只使用 Node 内置模块，没有运行时依赖。
+- 状态按 Agent 保存在 WeakMap 里，同一个模式的会话共享同一个插件实例。
+- 子代理会话默认不提醒：子代理的产出由父代理转述。
+- 提醒进入会话历史后，后续每个请求都会带上它（约 200-300 token）；默认 `remindAfter: 3` 且 `repeatInterval: 0` 控制成本。
+
+## 开发与测试
+
+离线自测不需要 DSH：
+
+```bash
+node test/ck-progress-selftest.mjs
+```
+
+覆盖 34 项检查：可见提醒注入、沉默计数、中断与失败重试不计、累积节奏、重复间隔、上次汇报节选、续跑一次、子代理过滤、volatile 配置、硬拦截与豁免、同一步不重复注入等。
+
+## 目录结构
+
+```
+package.json                   包声明（dsh.bundle.patch 指向 cordis.patch.yml）
+cordis.patch.yml               预设声明：id ck、名称「CK 模式」、插件清单与 persona
+index.js                       Host 插件 ck-progress：进度提醒与续跑
+test/ck-progress-selftest.mjs  离线自测
+```
+
+## English
+
+CK Mode is a DeepSeek Harness agent preset that makes the model report progress while it works. Tool calls stay on PTC: the model writes a small program that calls tools. After 3 consecutive silent steps it injects a visible progress reminder as a real user message, counts only committed assistant messages, includes an excerpt of the last report, and continues once when the model stops after a report. Install with `github:hjkl950217/dsh-ck-mode`. Requires DSH `^0.3.0-rc.4`. MIT licensed.
+
+## License
+
+MIT
