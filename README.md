@@ -79,9 +79,9 @@ node test/ck-progress-selftest.mjs
 ## 目录结构
 
 ```
-package.json                   包声明（dsh.bundle.patch 指向 cordis.patch.yml）
-cordis.patch.yml               预设声明：id ck、名称「CK 模式」、插件清单与 persona
-index.js                       Host 插件 ck-progress：进度提醒与续跑
+package.json                   包声明（dsh.bundle.patch 指向 src/cordis.patch.yml）
+src/cordis.patch.yml           预设声明：id ck、名称「CK 模式」、插件清单与 persona
+src/index.js                   Host 插件 ck-progress：进度提醒与续跑
 test/ck-progress-selftest.mjs  离线自测
 ```
 

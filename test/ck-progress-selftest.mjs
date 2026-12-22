@@ -10,7 +10,7 @@
  * 用法：node test/ck-progress-selftest.mjs
  */
 
-const { apply } = await import(new URL('../index.js', import.meta.url).href)
+const { apply } = await import(new URL('../src/index.js', import.meta.url).href)
 
 function makeHarness() {
   const handlers = new Map()
