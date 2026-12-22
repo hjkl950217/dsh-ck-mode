@@ -29,12 +29,6 @@ github:hjkl950217/dsh-ck-mode
 dsh plugin --profile <profile> add github:hjkl950217/dsh-ck-mode
 ```
 
-npm 上已发布同名包，也可以直接装：
-
-```bash
-dsh plugin --profile <profile> add dsh-ck-mode
-```
-
 安装后重启 DSH，新建会话，在模式选择器里选「CK 模式」。
 
 要求：DSH `>=0.3.0-rc.2 <0.4.0-0`，Node.js `>=20`。
@@ -116,7 +110,7 @@ test/ck-progress-selftest.mjs  离线自测
 
 ## English
 
-CK Mode is a DeepSeek Harness agent preset that makes the model report progress while it works. Tool calls stay on PTC: the model writes a small program that calls tools. After 3 consecutive silent steps it injects a visible progress reminder as a real user message, counts only committed assistant messages, includes an excerpt of the last report, and continues once when the model stops after a report. Install with `github:hjkl950217/dsh-ck-mode` or the npm package `dsh-ck-mode`. Requires DSH `>=0.3.0-rc.2 <0.4.0-0`. In dsh-go it declares a `dshGo` manifest with a `turn.note` contribution that shows how many progress reminders CK Mode sent in each turn. MIT licensed.
+CK Mode is a DeepSeek Harness agent preset that makes the model report progress while it works. Tool calls stay on PTC: the model writes a small program that calls tools. After 3 consecutive silent steps it injects a visible progress reminder as a real user message, counts only committed assistant messages, includes an excerpt of the last report, and continues once when the model stops after a report. Install with `github:hjkl950217/dsh-ck-mode`. Requires DSH `>=0.3.0-rc.2 <0.4.0-0`. In dsh-go it declares a `dshGo` manifest with a `turn.note` contribution that shows how many progress reminders CK Mode sent in each turn. MIT licensed.
 
 ## License
 
