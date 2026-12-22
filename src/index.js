@@ -173,6 +173,50 @@ export function apply(ctx, config) {
   /** @type {WeakMap<object, ReturnType<typeof createState>>} */
   const states = new WeakMap()
 
+  /** dsh-go 原生尾注：按会话记录每轮发出的进度提醒次数。 */
+  /** @type {Map<string, { turns: Map<number, number>, listeners: Set<() => void> }>} */
+  const sessionNotes = new Map()
+
+  /** 取一个会话的尾注记录。 */
+  const noteOf = (sessionId) => {
+    let note = sessionNotes.get(sessionId)
+    if (note === undefined) {
+      note = { turns: new Map(), listeners: new Set() }
+      sessionNotes.set(sessionId, note)
+    }
+    return note
+  }
+
+  /** 通知订阅者：该会话的尾注数据变了。 */
+  const notifyNote = (note) => {
+    for (const push of note.listeners) push()
+  }
+
+  /** 取 agent 所属会话的 id；真实会话与自测 mock 两种形状都接受。 */
+  const sessionIdOf = (agent) => {
+    const id = agent?.session?.id ?? agent?.session?.header?.id
+    return typeof id === 'string' && id !== '' ? id : undefined
+  }
+
+  /** 记一次提醒，并刷新该会话的尾注。 */
+  const recordReminder = (agent, turn) => {
+    const sessionId = sessionIdOf(agent)
+    if (sessionId === undefined) return
+    const note = noteOf(sessionId)
+    note.turns.set(turn, (note.turns.get(turn) ?? 0) + 1)
+    notifyNote(note)
+  }
+
+  /** 新一轮开始时清掉该轮旧的提醒计数。 */
+  const resetNoteTurn = (agent, turn) => {
+    const sessionId = sessionIdOf(agent)
+    if (sessionId === undefined) return
+    const note = sessionNotes.get(sessionId)
+    if (note === undefined || !note.turns.has(turn)) return
+    note.turns.delete(turn)
+    notifyNote(note)
+  }
+
   /** @param {object} agent */
   const stateOf = (agent) => {
     let state = states.get(agent)
@@ -284,6 +328,7 @@ export function apply(ctx, config) {
     if (state.turn !== turn) {
       beginTurn(state)
       state.turn = turn
+      resetNoteTurn(agent, turn)
     }
     state.step = step
     if (state.reminderDecidedFor === step) {
@@ -293,6 +338,7 @@ export function apply(ctx, config) {
     }
     state.reminderDecidedFor = step
     state.reminder = decideReminder(state)
+    if (state.reminder !== '') recordReminder(agent, state.turn)
     if (state.reminder === '') return decision
     return { ...decision, messages: [...messages, userMessage(state.reminder, 'ck-progress')] }
   })
@@ -382,5 +428,27 @@ export function apply(ctx, config) {
   // Agent 销毁时清掉状态。
   ctx.on('agent/disposed', ({ agent }) => {
     states.delete(agent)
+  })
+
+  // dsh-go 原生尾注：每轮脚注显示 CK 模式在这一轮发过几次进度提醒。
+  // 没有 dsh-go 桥接的主机上这段不会执行，CK 模式其余功能照常。
+  ctx.inject(['dshGo'], (ctx) => {
+    if (typeof ctx.dshGo.turnNote !== 'function') return
+    ctx.dshGo.turnNote('ck-progress', (scope, emit) => {
+      const sessionId = scope?.sessionId
+      if (typeof sessionId !== 'string' || sessionId === '') return () => {}
+      const note = noteOf(sessionId)
+      const push = () => {
+        /** @type {Record<string, { text: string }>} */
+        const data = {}
+        for (const [turn, count] of note.turns) {
+          data[turn] = { text: `CK 已提醒 ${count} 次` }
+        }
+        emit(data)
+      }
+      note.listeners.add(push)
+      push()
+      return () => { note.listeners.delete(push) }
+    })
   })
 }

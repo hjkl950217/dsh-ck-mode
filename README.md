@@ -28,9 +28,23 @@ github:hjkl950217/dsh-ck-mode
 dsh plugin --profile <profile> add github:hjkl950217/dsh-ck-mode
 ```
 
+npm 上已发布同名包，也可以直接装：
+
+```bash
+dsh plugin --profile <profile> add dsh-ck-mode
+```
+
 安装后重启 DSH，新建会话，在模式选择器里选「CK 模式」。
 
-要求：DSH `^0.3.0-rc.4`，Node.js `>=20`。
+要求：DSH `>=0.3.0-rc.2 <0.4.0-0`，Node.js `>=20`。
+
+## 在 dsh-go 里使用
+
+包内声明了 dsh-go 原生清单 `dshGo`（协议 v1），贡献一个 `turn.note` 回合尾注。在 dsh-go 里打开会话后，每轮脚注末尾会显示 CK 模式在这一轮发出的进度提醒次数，例如「CK 已提醒 2 次」。
+
+- 需要 dsh-go 主机装有兼容的 `dsh-go-bridge`；没有桥接的主机上这段不执行，CK 模式的预设与提醒照常工作。
+- 尾注只显示提醒次数，不改变 CK 模式的提醒逻辑与配置。
+- 在 dsh-go 的插件市场安装后，在模式选择器里选「CK 模式」即可。
 
 ## 配置
 
@@ -74,7 +88,7 @@ dsh plugin --profile <profile> add github:hjkl950217/dsh-ck-mode
 node test/ck-progress-selftest.mjs
 ```
 
-覆盖 34 项检查：可见提醒注入、沉默计数、中断与失败重试不计、累积节奏、重复间隔、上次汇报节选、续跑一次、子代理过滤、volatile 配置、硬拦截与豁免、同一步不重复注入等。
+覆盖 40 项检查：可见提醒注入、沉默计数、中断与失败重试不计、累积节奏、重复间隔、上次汇报节选、续跑一次、子代理过滤、volatile 配置、硬拦截与豁免、同一步不重复注入，以及 dsh-go 回合尾注的注册、计数与取消订阅等。
 
 ## 目录结构
 
@@ -87,7 +101,7 @@ test/ck-progress-selftest.mjs  离线自测
 
 ## English
 
-CK Mode is a DeepSeek Harness agent preset that makes the model report progress while it works. Tool calls stay on PTC: the model writes a small program that calls tools. After 3 consecutive silent steps it injects a visible progress reminder as a real user message, counts only committed assistant messages, includes an excerpt of the last report, and continues once when the model stops after a report. Install with `github:hjkl950217/dsh-ck-mode`. Requires DSH `^0.3.0-rc.4`. MIT licensed.
+CK Mode is a DeepSeek Harness agent preset that makes the model report progress while it works. Tool calls stay on PTC: the model writes a small program that calls tools. After 3 consecutive silent steps it injects a visible progress reminder as a real user message, counts only committed assistant messages, includes an excerpt of the last report, and continues once when the model stops after a report. Install with `github:hjkl950217/dsh-ck-mode` or the npm package `dsh-ck-mode`. Requires DSH `>=0.3.0-rc.2 <0.4.0-0`. In dsh-go it declares a `dshGo` manifest with a `turn.note` contribution that shows how many progress reminders CK Mode sent in each turn. MIT licensed.
 
 ## License
 

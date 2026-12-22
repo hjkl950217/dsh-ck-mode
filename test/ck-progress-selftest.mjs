@@ -12,7 +12,7 @@
 
 const { apply } = await import(new URL('../src/index.js', import.meta.url).href)
 
-function makeHarness() {
+function makeHarness(options = {}) {
   const handlers = new Map()
   const contexts = []
   const guards = []
@@ -24,6 +24,9 @@ function makeHarness() {
     },
     systemPrompt: { context(def) { contexts.push(def) } },
     tools: { guard(fn) { guards.push(fn) } },
+    inject(deps, fn) {
+      if (deps.includes('dshGo') && options.dshGo !== undefined) fn({ ...ctx, dshGo: options.dshGo })
+    },
   }
   const fire = (name, payload) => {
     for (const fn of handlers.get(name) ?? []) fn(payload)
@@ -315,6 +318,49 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   const a = await h.preStep(agent, 1, 2)
   const b = await h.preStep(agent, 1, 2)
   check('同一步重复进入不叠加提醒', (b.messages ?? []).filter((m) => m.source?.kind === 'ck-progress').length <= 1)
+}
+
+// ---- 16. dsh-go 原生尾注：每轮提醒次数 ----
+{
+  const notes = new Map()
+  const dshGo = { turnNote(id, dataFn) { notes.set(id, dataFn) } }
+  const h = makeHarness({ dshGo })
+  apply(h.ctx, { remindAfter: 1 })
+  check('dsh-go 注册了 turn.note', notes.has('ck-progress'))
+  const dataFn = notes.get('ck-progress')
+  const agent = makeAgent('s16')
+  const emitted = []
+  const dispose = dataFn({ sessionId: 's16' }, (data) => emitted.push(data))
+  check('初始尾注为空', JSON.stringify(emitted.at(-1)) === '{}', JSON.stringify(emitted.at(-1)))
+  await silentStep(h, agent, 1, 1)
+  await h.preStep(agent, 1, 2)
+  const last = emitted.at(-1)
+  check('提醒后尾注显示次数', last?.[1]?.text === 'CK 已提醒 1 次', JSON.stringify(last))
+  const before = emitted.length
+  dispose()
+  await silentStep(h, agent, 2, 1)
+  await h.preStep(agent, 2, 2)
+  check('取消订阅后不再推送', emitted.length === before, String(emitted.length - before))
+}
+
+// ---- 17. dsh-go 旧桥接没有 turnNote 时不报错 ----
+{
+  const h = makeHarness({ dshGo: {} })
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s17')
+  await silentStep(h, agent, 1, 1)
+  const d = await h.preStep(agent, 1, 2)
+  check('旧桥接不影响提醒', injected(d).includes('进度提醒'))
+}
+
+// ---- 18. 没有 dsh-go 桥接时 apply 不报错 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, { remindAfter: 1 })
+  const agent = makeAgent('s18')
+  await silentStep(h, agent, 1, 1)
+  const d = await h.preStep(agent, 1, 2)
+  check('无桥接时提醒照常', injected(d).includes('进度提醒'))
 }
 
 // ---- 输出 ----
