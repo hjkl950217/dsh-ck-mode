@@ -23,11 +23,13 @@
   "type": "module",
   "exports": {
     ".": "./src/index.js",
+    "./config": "./src/config.js",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./src/cordis.patch.yml"
   },
   "files": [
     "src/index.js",
+    "src/config.js",
     "src/cordis.patch.yml",
     "README.md",
     "LICENSE"

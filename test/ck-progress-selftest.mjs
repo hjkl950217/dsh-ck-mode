@@ -31,6 +31,9 @@ function makeHarness(options = {}) {
     inject(deps, fn) {
       if (deps.includes('dshGo') && options.dshGo !== undefined) fn({ ...ctx, dshGo: options.dshGo })
     },
+    get(name) {
+      return name === 'ckConfig' ? options.ckConfig : undefined
+    },
   }
   const fire = (name, ...payload) => {
     for (const fn of handlers.get(name) ?? []) fn(...payload)
@@ -440,6 +443,25 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   check('中途更新清单后计数清零，重新累计', !(d3.messages ?? []).some((m) => m.source?.kind === 'ck-todo-reminder'))
 }
 
+
+// ---- 22. 根级 ck-config 服务优先于预设行 config ----
+{
+  const h = makeHarness({ ckConfig: { extraInstructions: '思考时使用简体中文' } })
+  apply(h.ctx, { extraInstructions: '行内默认' })
+  const extra = h.sections.find((s) => s.name === 'ck-progress:extra-instructions')
+  check('ck-config 服务覆盖行内配置', extra?.text() === '思考时使用简体中文', String(extra?.text?.()))
+}
+{
+  const h = makeHarness({ ckConfig: { todoRemindAfter: 2 } })
+  apply(h.ctx, { todoRemindAfter: 5, remindAfter: 999 })
+  const agent = makeAgent('s22')
+  const commit = () => h.fire('session/event', agent.session, { type: 'assistant/message', data: {} })
+  h.fire('session/event', agent.session, { type: 'todo/write', data: { todos: [{ content: 'a', status: 'in_progress' }] } })
+  await silentStep(h, agent, 1, 1); commit()
+  await silentStep(h, agent, 1, 2); commit()
+  const d3 = await h.preStep(agent, 1, 3)
+  check('ck-config 的 todoRemindAfter 生效', (d3.messages ?? []).some((m) => m.source?.kind === 'ck-todo-reminder'), JSON.stringify(d3.messages.map((m) => m.source?.kind)))
+}
 
 // ---- 输出 ----
 const failed = results.filter((r) => !r.ok)

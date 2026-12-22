@@ -178,15 +178,27 @@ function createState() {
  * @param {object} [config] - Loader 行配置。
  */
 export function apply(ctx, config) {
-  const remindAfter = Math.max(1, Math.trunc(readField(config, 'remindAfter', DEFAULTS.remindAfter)))
-  const repeatInterval = Math.max(0, Math.trunc(readField(config, 'repeatInterval', DEFAULTS.repeatInterval)))
-  const denyAfter = Math.max(0, Math.trunc(readField(config, 'denyAfter', DEFAULTS.denyAfter)))
-  const includeSubagents = readField(config, 'includeSubagents', DEFAULTS.includeSubagents) === true
-  const continueAfterReport = readField(config, 'continueAfterReport', DEFAULTS.continueAfterReport) !== false
-  const excerptChars = Math.max(40, Math.trunc(readField(config, 'excerptChars', DEFAULTS.excerptChars)))
-  const denialReason = String(readField(config, 'denialReason', DEFAULT_DENIAL_REASON))
-  const extraInstructions = String(readField(config, 'extraInstructions', DEFAULTS.extraInstructions)).trim()
-  const todoRemindAfter = Math.max(0, Math.trunc(readField(config, 'todoRemindAfter', DEFAULTS.todoRemindAfter)))
+  /**
+   * 读一个配置字段：优先根级 ck-config 行提供的服务（profile 的 cordis.patch.yml 能覆盖它），
+   * 其次本行 config，最后默认值。预设内部的 ck-progress 行本身无法被 profile patch 按 id 覆盖。
+   */
+  const setting = (key, fallback) => {
+    const shared = typeof ctx.get === 'function' ? ctx.get('ckConfig') : undefined
+    if (shared !== undefined && shared !== null) {
+      const value = readField(shared, key, undefined)
+      if (value !== undefined) return value
+    }
+    return readField(config, key, fallback)
+  }
+  const remindAfter = Math.max(1, Math.trunc(setting('remindAfter', DEFAULTS.remindAfter)))
+  const repeatInterval = Math.max(0, Math.trunc(setting('repeatInterval', DEFAULTS.repeatInterval)))
+  const denyAfter = Math.max(0, Math.trunc(setting('denyAfter', DEFAULTS.denyAfter)))
+  const includeSubagents = setting('includeSubagents', DEFAULTS.includeSubagents) === true
+  const continueAfterReport = setting('continueAfterReport', DEFAULTS.continueAfterReport) !== false
+  const excerptChars = Math.max(40, Math.trunc(setting('excerptChars', DEFAULTS.excerptChars)))
+  const denialReason = String(setting('denialReason', DEFAULT_DENIAL_REASON))
+  const extraInstructions = String(setting('extraInstructions', DEFAULTS.extraInstructions)).trim()
+  const todoRemindAfter = Math.max(0, Math.trunc(setting('todoRemindAfter', DEFAULTS.todoRemindAfter)))
 
   /** @type {WeakMap<object, ReturnType<typeof createState>>} */
   const states = new WeakMap()

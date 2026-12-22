@@ -165,20 +165,6 @@
             name: '@deepseek-ai/dsh-tool-registry-ptc'
           - id: ck-progress
             name: 'dsh-ck-mode'
-            config:
-              # 连续沉默达到这么多步才提醒一次（累积节奏，不是每步都提醒）。
-              remindAfter: 3
-              # 提醒过后再积累这么多步重复提醒；0 表示一段沉默只提醒一次。
-              repeatInterval: 0
-              # 连续沉默达到这么多步就拒绝工具调用；0 表示关闭硬拦截。
-              denyAfter: 0
-              includeSubagents: false
-              continueAfterReport: true
-              excerptChars: 400
-              # 清单有未完成项且连续多少步没更新就提醒；0 表示关闭。
-              todoRemindAfter: 5
-              # 额外的系统提示词指令，追加在 CK 模式提示词之后；空串表示不追加。
-              extraInstructions: ''
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-document
@@ -189,3 +175,20 @@
           - id: tool-plugin-market
             name: '@deepseek-ai/dsh-plugin-market/tools'
             disabled: true
+    # 根级配置行：profile 的 cordis.patch.yml 可以按 id 覆盖这一行（预设内部的 ck-progress 行覆盖不到）。
+    - id: ck-config
+      name: 'dsh-ck-mode/config'
+      config:
+        # 连续沉默达到这么多步才提醒一次（累积节奏，不是每步都提醒）。
+        remindAfter: 3
+        # 提醒过后再积累这么多步重复提醒；0 表示一段沉默只提醒一次。
+        repeatInterval: 0
+        # 连续沉默达到这么多步就拒绝工具调用；0 表示关闭硬拦截。
+        denyAfter: 0
+        includeSubagents: false
+        continueAfterReport: true
+        excerptChars: 400
+        # 清单有未完成项且连续多少步没更新就提醒；0 表示关闭。
+        todoRemindAfter: 5
+        # 额外的系统提示词指令，追加在 CK 模式提示词之后；空串表示不追加。
+        extraInstructions: ''

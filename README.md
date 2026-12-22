@@ -49,11 +49,11 @@ dsh plugin --profile <profile> add dsh-ck-mode
 
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 里覆盖 `ck-progress` 行：
+在 profile 的 `cordis.patch.yml` 里覆盖根级 `ck-config` 行：
 
 ```yaml
-- id: ck-progress
-  name: dsh-ck-mode
+- id: ck-config
+  name: dsh-ck-mode/config
   config:
     remindAfter: 3
     repeatInterval: 0
@@ -64,6 +64,12 @@ dsh plugin --profile <profile> add dsh-ck-mode
     todoRemindAfter: 5
     extraInstructions: ''
 ```
+
+只写要改的字段即可，其余字段回退到默认值。
+
+`ck-config` 是包在 profile 根级插入的一行，`ck-progress` 通过 `ctx.get('ckConfig')` 读取它。**不要写 `- id: ck-progress`**：它在预设 `preset-ck` 的 `config.plugins` 里，不在 profile 的 Loader 树中，profile patch 按 id 找不到它（实测 `applyEntryPatches` 报 entry not found）。要改预设内部的行，只能改插件源码的 `src/cordis.patch.yml`，或整行覆盖 `preset-ck`。
+
+DSH 界面方面：设置页右上角有「打开配置文件」按钮（仅本机桌面端），会用系统默认文本编辑器打开当前 profile 的 `cordis.patch.yml`；DSH 没有内置的 YAML 编辑器，也没有 CK 配置项的设置表单（`dsh-settings` 的 schema 表单只对带 `.volatile()` Config schema 的 profile 根条目生成，CK 没有导出 schema）。
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
@@ -80,7 +86,8 @@ dsh plugin --profile <profile> add dsh-ck-mode
 ## 实现要点
 
 - 只新增预设 `ck`（名称「CK 模式」），不改官方预设。
-- 插件 `ck-progress` 只使用 Node 内置模块，没有运行时依赖。
+- 插件 `ck-progress` 与根级 `ck-config` 只使用 Node 内置模块，没有运行时依赖。
+- 可调参数放在根级 `ck-config` 行（`src/config.js` 提供 `ckConfig` 服务），预设内的 `ck-progress` 用 `ctx.get('ckConfig')` 读取；预设内部行无法被 profile patch 按 id 覆盖。
 - 状态按 Agent 保存在 WeakMap 里，同一个模式的会话共享同一个插件实例。
 - 子代理会话默认不提醒：子代理的产出由父代理转述。
 - **pre-step 基于 `decision.messages` 追加**，不用入参 `messages` 重组：更内层（或 `prepend`）的 listener 往 `decision.messages` 追加的消息（如运行时环境快照）不会被丢掉。
@@ -95,14 +102,15 @@ dsh plugin --profile <profile> add dsh-ck-mode
 node test/ck-progress-selftest.mjs
 ```
 
-覆盖 50 项检查：可见提醒注入、沉默计数、中断与失败重试不计、累积节奏、重复间隔、上次汇报节选、续跑一次、子代理过滤、volatile 配置、硬拦截与豁免、同一步不重复注入与重入重放、清单陈旧提醒、`extraInstructions` 配置，以及 dsh-go 回合尾注的注册、计数与取消订阅等。
+覆盖 52 项检查：可见提醒注入、沉默计数、中断与失败重试不计、累积节奏、重复间隔、上次汇报节选、续跑一次、子代理过滤、volatile 配置、硬拦截与豁免、同一步不重复注入与重入重放、清单陈旧提醒、`extraInstructions` 配置、根级 `ck-config` 服务覆盖，以及 dsh-go 回合尾注的注册、计数与取消订阅等。
 
 ## 目录结构
 
 ```
 package.json                   包声明（dsh.bundle.patch 指向 src/cordis.patch.yml）
-src/cordis.patch.yml           预设声明：id ck、名称「CK 模式」、插件清单与 persona
-src/index.js                   Host 插件 ck-progress：进度提醒与续跑
+src/cordis.patch.yml           预设声明：id ck、名称「CK 模式」、插件清单与 persona；根级 ck-config 行
+src/index.js                   Host 插件 ck-progress：进度提醒、清单提醒与续跑
+src/config.js                  根级插件 ck-config：提供 ckConfig 服务给 ck-progress 读配置
 test/ck-progress-selftest.mjs  离线自测
 ```
 
