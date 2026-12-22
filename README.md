@@ -66,4 +66,4 @@ dsh plugin --profile <profile> add github:hjkl950217/dsh-ck-mode
 
 ## License
 
-MIT
+MITNC-1.0（MIT + NO CLAUDE License），全文见 [LICENSE](LICENSE)。
