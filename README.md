@@ -49,14 +49,15 @@ dsh plugin --profile <profile> add github:hjkl950217/dsh-ck-mode
 - id: ck-config
   name: dsh-ck-mode/config
   config:
-    remindAfter: 3
-    repeatInterval: 0
-    denyAfter: 0
-    includeSubagents: false
-    continueAfterReport: true
-    excerptChars: 400
-    todoRemindAfter: 5
-    extraInstructions: ''
+    remindAfter: 3            # 连续几步沉默后才提醒（累积节奏）
+    repeatInterval: 0         # 提醒后再积累几步重复；0 = 一段沉默只提醒一次
+    denyAfter: 0              # 连续几步沉默后拒绝工具调用；0 = 关闭硬拦截
+    includeSubagents: false   # 子代理会话是否也提醒
+    continueAfterReport: true # 只写汇报就停住时是否补一次继续
+    excerptChars: 400         # 提醒里引用上次汇报的最大字数
+    todoRemindAfter: 5        # 清单有未完成项且连续几步没更新就提醒；0 = 关闭
+    extraInstructions: ''     # 追加在 CK 模式系统提示词之后的额外指令（不改源码）
+    denialReason: '先向用户汇报进度，再调用工具……'  # 硬拦截时返回给模型的拒绝理由
 ```
 
 只写要改的字段即可，其余字段回退到默认值。
@@ -73,7 +74,7 @@ DSH 界面方面：设置页右上角有「打开配置文件」按钮（仅本�
 | `includeSubagents` | `false` | 是否也提醒子代理会话 |
 | `continueAfterReport` | `true` | 只写汇报就停住时是否补一次继续 |
 | `excerptChars` | `400` | 提醒里引用上次汇报的最大字数 |
-| `denialReason` | 内置文案 | 硬拦截时返回给模型的理由 |
+| `denialReason` | 内置文案 | 硬拦截时返回给模型的拒绝理由；内置默认是「先向用户汇报进度，再调用工具：用 1-2 句中文说明刚完成什么、现在在做什么、下一步打算做什么。」 |
 | `todoRemindAfter` | `5` | 清单有未完成项且连续多少步没更新就提醒；`0` 表示关闭 |
 | `extraInstructions` | `''` | 追加在 CK 模式系统提示词之后的额外指令，不改源码即可加约束（如「思考时使用简体中文」） |
 
