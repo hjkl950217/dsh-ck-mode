@@ -182,13 +182,13 @@
         # 连续沉默达到这么多步才提醒一次（累积节奏，不是每步都提醒）。
         remindAfter: 3
         # 提醒过后再积累这么多步重复提醒；0 表示一段沉默只提醒一次。
-        repeatInterval: 0
+        repeatInterval: 8
         # 连续沉默达到这么多步就拒绝工具调用；0 表示关闭硬拦截。
-        denyAfter: 0
+        denyAfter: 20
         includeSubagents: false
         continueAfterReport: true
         excerptChars: 400
         # 清单有未完成项且连续多少步没更新就提醒；0 表示关闭。
         todoRemindAfter: 5
         # 额外的系统提示词指令，追加在 CK 模式提示词之后；空串表示不追加。
-        extraInstructions: ''
+        extraInstructions: '思考时**必须**使用简体中文!'

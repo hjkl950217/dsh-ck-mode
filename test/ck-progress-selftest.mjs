@@ -299,14 +299,17 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   check('豁免工具放行', exempt === undefined)
 }
 
-// ---- 13. 硬拦截默认关闭 ----
+// ---- 13. 默认 denyAfter=20：不到阈值不拦，达到才拦 ----
 {
   const h = makeHarness()
   apply(h.ctx, {})
   const agent = makeAgent('s13')
-  await silentStep(h, agent, 1, 1)
-  const v = h.guards[0]({ agent, name: 'run_code', parent: undefined, attempt: { text: '' } })
-  check('denyAfter=0 时不拦截', v === undefined)
+  for (let step = 1; step <= 19; step += 1) await silentStep(h, agent, 1, step)
+  const before = h.guards[0]({ agent, name: 'run_code', parent: undefined, attempt: { text: '' } })
+  check('默认不到 20 步不拦截', before === undefined, String(before).slice(0, 40))
+  await silentStep(h, agent, 1, 20)
+  const at = h.guards[0]({ agent, name: 'run_code', parent: undefined, attempt: { text: '' } })
+  check('默认到 20 步就拦截', typeof at === 'string' && at.length > 0, String(at).slice(0, 40))
 }
 
 // ---- 14. 配置支持 volatile 包装 ----
@@ -397,8 +400,8 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
 }
 {
   const h = makeHarness()
-  apply(h.ctx, {})
-  check('未配置时不注册额外指令 section', h.sections.every((s) => s.name !== 'ck-progress:extra-instructions'))
+  apply(h.ctx, { extraInstructions: '' })
+  check('显式置空时不注册额外指令 section', h.sections.every((s) => s.name !== 'ck-progress:extra-instructions'))
 }
 
 // ---- 21. 清单陈旧提醒：未完成清单连续 todoRemindAfter 步不更新就提醒一次 ----
@@ -461,6 +464,23 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   await silentStep(h, agent, 1, 2); commit()
   const d3 = await h.preStep(agent, 1, 3)
   check('ck-config 的 todoRemindAfter 生效', (d3.messages ?? []).some((m) => m.source?.kind === 'ck-todo-reminder'), JSON.stringify(d3.messages.map((m) => m.source?.kind)))
+}
+
+// ---- 23. 仓库默认参数：remindAfter=3、repeatInterval=8、denyAfter=20、默认中文指令 ----
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s23')
+  await silentStep(h, agent, 1, 1)
+  await silentStep(h, agent, 1, 2)
+  await silentStep(h, agent, 1, 3)
+  const d4 = await h.preStep(agent, 1, 4)
+  check('默认 remindAfter=3 时第 4 步提醒', injected(d4).includes('进度提醒'))
+  for (let step = 4; step <= 11; step += 1) await silentStep(h, agent, 1, step)
+  const d12 = await h.preStep(agent, 1, 12)
+  check('默认 repeatInterval=8 时再隔 8 步重复提醒', injected(d12).includes('进度提醒'))
+  const extra = h.sections.find((s) => s.name === 'ck-progress:extra-instructions')
+  check('默认注册中文思考指令', extra?.text() === '思考时**必须**使用简体中文!', String(extra?.text?.()))
 }
 
 // ---- 输出 ----

@@ -44,9 +44,9 @@ const DEFAULTS = {
   /** 连续多少步没有说明就提醒。 */
   remindAfter: 3,
   /** 提醒过一次后，再积累多少步沉默重复提醒；0 表示一段沉默只提醒一次。 */
-  repeatInterval: 0,
+  repeatInterval: 8,
   /** 连续多少步没有说明就拒绝工具调用；0 表示关闭。 */
-  denyAfter: 0,
+  denyAfter: 20,
   /** 是否也提醒子代理会话；默认不提醒。 */
   includeSubagents: false,
   /** 被提醒后只写了汇报就停住时，是否补一次继续执行。 */
@@ -54,7 +54,7 @@ const DEFAULTS = {
   /** 提醒里引用的上一次汇报最多保留多少字符。 */
   excerptChars: 400,
   /** 额外的系统提示词指令，空串表示不追加。 */
-  extraInstructions: '',
+  extraInstructions: '思考时**必须**使用简体中文!',
   /** 清单有未完成项且连续多少步没有更新就提醒；0 表示关闭。 */
   todoRemindAfter: 5,
 }
