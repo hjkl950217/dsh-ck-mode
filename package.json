@@ -1,6 +1,6 @@
 {
   "name": "dsh-ck-mode",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "CK 模式：DeepSeek Harness 的会话模式，让模型干活时持续汇报进度，工具调用沿用 PTC 的程序方式。",
   "license": "SEE LICENSE IN LICENSE",
   "author": "长空X",
