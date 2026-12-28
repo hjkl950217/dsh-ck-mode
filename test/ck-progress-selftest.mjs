@@ -134,6 +134,13 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   const text = injected(d4)
   check('沉默达阈值后注入提醒', text.includes('进度提醒'), text.slice(0, 40))
   check('提醒是一条 user 消息', (d4.messages ?? []).some((m) => m.role === 'user' && m.source?.kind === 'ck-progress'))
+  {
+    const msg = (d4.messages ?? []).find((m) => m.source?.kind === 'ck-progress')
+    check('注入消息符合 user/message 校验形状（id/role/content/source.kind）',
+      typeof msg?.id === 'string' && msg.id !== '' && msg.role === 'user'
+      && Array.isArray(msg.content) && msg.content[0]?.type === 'text' && typeof msg.content[0]?.text === 'string'
+      && typeof msg.source?.kind === 'string' && msg.source.kind !== '')
+  }
   check('提醒不挤掉原有消息', (d4.messages ?? []).length >= 1)
   check('提醒要求只讲增量', text.includes('新增进展') && text.includes('不要重复'))
   check('提醒要求继续做事', text.includes('不要停在这里'))
@@ -293,7 +300,7 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   await silentStep(h, agent, 1, 2)
   const direct = h.guards[0]({ agent, name: 'run_code', parent: undefined, attempt: { text: '' } })
   check('沉默达阈值后拒绝直接调用', typeof direct === 'string' && direct.length > 0, String(direct).slice(0, 40))
-  const nested = h.guards[0]({ agent, name: 'read', parent: { id: 'p' }, attempt: { text: '' } })
+  const nested = h.guards[0]({ agent, name: 'read', parent: { token: Symbol('p'), host: undefined }, attempt: { text: '' } })
   check('程序内部嵌套调用放行', nested === undefined)
   const exempt = h.guards[0]({ agent, name: 'ask_user_question', parent: undefined, attempt: { text: '' } })
   check('豁免工具放行', exempt === undefined)
@@ -481,6 +488,24 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   check('默认 repeatInterval=8 时再隔 8 步重复提醒', injected(d12).includes('进度提醒'))
   const extra = h.sections.find((s) => s.name === 'ck-progress:extra-instructions')
   check('默认注册中文思考指令', extra?.text() === '思考时**必须**使用简体中文!', String(extra?.text?.()))
+}
+
+// ---- 24. 预设清单与 DSH 0.4.0-rc.1 兼容 ----
+{
+  const fs = await import('node:fs')
+  const patch = fs.readFileSync(new URL('../src/cordis.patch.yml', import.meta.url), 'utf8')
+  // 只看实际配置行，注释里会提到被移除的旧插件名。
+  const body = patch.split('\n').filter((line) => !line.trim().startsWith('#')).join('\n')
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  check('预设不再引用已移除的 workflow 插件', !/dsh-workflow-ptc|dsh-tool-workflow/.test(body))
+  check('预设不再保留 workflowEngine 隔离', !/workflowEngine/.test(body))
+  check('subagent 工具回到顶层，不再包在 delegation 分组里',
+    !/id: delegation/.test(body)
+    && body.includes('\n          - id: tool-subagent\n')
+    && body.includes('\n          - id: tool-subagent-fork\n'))
+  check('预设保留 ck-progress 与根级 ck-config 行', /id: ck-progress/.test(body) && /id: ck-config/.test(body))
+  check('engines.dsh 同时覆盖 0.3.0-rc.2 与 0.4.0-rc.1', pkg.engines.dsh === '>=0.3.0-rc.2 <0.5.0-0', String(pkg.engines.dsh))
+  check('不引入 0.4 才有的 progress-updates 行（保持 0.3 兼容）', !/dsh-progress-updates/.test(body))
 }
 
 // ---- 输出 ----

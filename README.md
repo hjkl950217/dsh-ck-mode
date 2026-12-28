@@ -28,7 +28,7 @@ dsh plugin --profile <profile> add github:hjkl950217/dsh-ck-mode
 
 重启 DSH，新建会话，在模式选择器里选「CK 模式」。
 
-要求：DSH `>=0.3.0-rc.2 <0.4.0-0`，Node.js `>=20`。
+要求：DSH `>=0.3.0-rc.2 <0.5.0-0`（已适配 0.4.0-rc.1），Node.js `>=20`。
 
 ### 在 dsh-go 里使用
 
