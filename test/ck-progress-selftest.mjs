@@ -1,5 +1,5 @@
 /**
- * ck-progress 的离线自测：用 mock 的宿主接口驱动插件，验证第二版的四条机制。
+ * ck-progress 的离线自测：用 mock 的宿主接口驱动插件，验证进度提醒与防重复等机制。
  *
  * 时序说明：某一步「有没有说话」要等这一步的响应提交后才确定，所以提醒只能落在
  * 下一次请求上。检查提醒时，都要走到下一步的 pre-step。
@@ -116,6 +116,26 @@ const injected = (decision) => {
   return (first.content ?? []).map((c) => c.text ?? '').join('')
 }
 const stop = (h, agent) => h.fire('agent/turn-stopping', { agent, signal: { aborted: false } })
+
+/** 模拟一次工具执行完成后的 tools/post-execute 瀑布，返回最终决策。 */
+const postTool = async (h, exec, result = { isError: false }) => {
+  let decision = { kind: 'accept' }
+  for (const fn of h.handlers.get('tools/post-execute') ?? []) {
+    decision = await fn(exec, result, () => Promise.resolve(decision))
+  }
+  return decision
+}
+/** 造一条工具执行记录；nested=true 表示程序内部的嵌套调用。 */
+const toolExec = (agent, name, args, nested = false) => ({
+  agent,
+  name,
+  arguments: args,
+  parent: nested ? { token: Symbol('p'), host: undefined } : undefined,
+})
+/** 取一步里 CK 注入的防重复提醒消息。 */
+const repeatMsgs = (decision) => (decision?.messages ?? []).filter((m) => m.source?.kind === 'ck-repeat-reminder')
+/** 取一步里 CK 注入的防重复提醒正文。 */
+const repeatTexts = (decision) => repeatMsgs(decision).map((m) => (m.content ?? []).map((c) => c.text ?? '').join(''))
 
 const results = []
 const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '' })
@@ -506,6 +526,191 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   check('预设保留 ck-progress 与根级 ck-config 行', /id: ck-progress/.test(body) && /id: ck-config/.test(body))
   check('engines.dsh 同时覆盖 0.3.0-rc.2 与 0.4.0-rc.1', pkg.engines.dsh === '>=0.3.0-rc.2 <0.5.0-0', String(pkg.engines.dsh))
   check('不引入 0.4 才有的 progress-updates 行（保持 0.3 兼容）', !/dsh-progress-updates/.test(body))
+}
+
+
+// ---- 25. 防重复（防死循环）：吸收官方 repeat-tool-reminder ----
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25')
+  const exec = toolExec(agent, 'run_code', { code: 'print(1)' })
+  await postTool(h, exec)
+  await postTool(h, exec)
+  const d2 = await h.preStep(agent, 1, 1)
+  check('防重复：前两次相同调用不提醒', repeatMsgs(d2).length === 0, JSON.stringify(d2.messages.map((m) => m.source?.kind)))
+  await postTool(h, exec)
+  const d3 = await h.preStep(agent, 1, 2)
+  const msgs = repeatMsgs(d3)
+  const text = repeatTexts(d3)[0] ?? ''
+  check('防重复：连续 3 次相同调用后注入提醒', msgs.length === 1 && text.includes('防重复提醒'), text.slice(0, 60))
+  check('防重复：提醒是一条 user 消息且来源为 ck-repeat-reminder',
+    msgs[0]?.role === 'user' && msgs[0]?.source?.kind === 'ck-repeat-reminder'
+    && Array.isArray(msgs[0]?.content) && msgs[0].content[0]?.type === 'text')
+  check('防重复：首次提醒要求换做法', text.includes('换一个做法') && text.includes('不要原样再调一遍'))
+}
+{
+  // 参数属性顺序不同视为同一次；参数不同会重置链
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25b')
+  await postTool(h, toolExec(agent, 'read', { path: 'a', limit: 10 }))
+  await postTool(h, toolExec(agent, 'read', { limit: 10, path: 'a' }))
+  await postTool(h, toolExec(agent, 'read', { path: 'a', limit: 10 }))
+  const d = await h.preStep(agent, 1, 1)
+  check('防重复：参数键顺序不同仍算同一次', repeatMsgs(d).length === 1, JSON.stringify(d.messages.map((m) => m.source?.kind)))
+}
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25c')
+  await postTool(h, toolExec(agent, 'read', { path: 'a' }))
+  await postTool(h, toolExec(agent, 'read', { path: 'a' }))
+  await postTool(h, toolExec(agent, 'read', { path: 'b' }))
+  await postTool(h, toolExec(agent, 'read', { path: 'a' }))
+  const d = await h.preStep(agent, 1, 1)
+  check('防重复：参数不同会重置计数链', repeatMsgs(d).length === 0, JSON.stringify(d.messages.map((m) => m.source?.kind)))
+}
+{
+  // 用户新消息清空链；CK 自己注入的提醒不清空链
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25d')
+  const exec = toolExec(agent, 'run_code', { code: 'same' })
+  await postTool(h, exec)
+  await postTool(h, exec)
+  await h.preStep(agent, 1, 1, [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }])
+  await postTool(h, exec)
+  const d1 = await h.preStep(agent, 1, 2)
+  check('防重复：用户发新消息会清空计数链', repeatMsgs(d1).length === 0, JSON.stringify(d1.messages.map((m) => m.source?.kind)))
+  await postTool(h, exec)
+  const d2 = await h.preStep(agent, 1, 3, [{ id: 'ck1', role: 'user', source: { kind: 'ck-progress' }, content: [{ type: 'text', text: '进度提醒' }] }])
+  check('防重复：CK 自己的提醒不会清空计数链', repeatMsgs(d2).length === 0, JSON.stringify(d2.messages.map((m) => m.source?.kind)))
+  await postTool(h, exec)
+  const d3 = await h.preStep(agent, 1, 4)
+  check('防重复：CK 提醒后链仍累计到阈值并触发', repeatMsgs(d3).length === 1, JSON.stringify(d3.messages.map((m) => m.source?.kind)))
+}
+{
+  // 排除工具不计数也不打断链；restartAfter 成功调用清空链；失败调用不享受 restartAfter
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25e')
+  const a = toolExec(agent, 'run_code', { code: 'x' })
+  await postTool(h, a)
+  await postTool(h, a)
+  await postTool(h, toolExec(agent, 'todo_write', { todos: [] }))
+  await postTool(h, a)
+  const d = await h.preStep(agent, 1, 1)
+  check('防重复：排除工具不打断计数链', repeatMsgs(d).length === 1, JSON.stringify(d.messages.map((m) => m.source?.kind)))
+}
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25f')
+  const a = toolExec(agent, 'run_code', { code: 'x' })
+  await postTool(h, a)
+  await postTool(h, a)
+  await postTool(h, toolExec(agent, 'wait_agent', { agent: 'a' }), { isError: false })
+  await postTool(h, a)
+  const d = await h.preStep(agent, 1, 1)
+  check('防重复：wait_agent 成功后清空计数链', repeatMsgs(d).length === 0, JSON.stringify(d.messages.map((m) => m.source?.kind)))
+}
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25g')
+  const failed = toolExec(agent, 'wait_agent', { agent: 'a' })
+  await postTool(h, failed, { isError: true })
+  await postTool(h, failed, { isError: true })
+  await postTool(h, failed, { isError: true })
+  const d = await h.preStep(agent, 1, 1)
+  check('防重复：失败调用不享受 restartAfter，仍会触发提醒', repeatMsgs(d).length === 1, JSON.stringify(d.messages.map((m) => m.source?.kind)))
+}
+{
+  // 阈值升级：3 次轻提醒、5 次详细提醒、8 次再提醒
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25h')
+  const exec = toolExec(agent, 'run_code', { code: 'loop()' })
+  for (let i = 0; i < 3; i += 1) await postTool(h, exec)
+  const d3 = await h.preStep(agent, 1, 1)
+  check('防重复：第 3 次是轻提醒', repeatTexts(d3).length === 1 && !repeatTexts(d3)[0].includes('连续次数'), repeatTexts(d3)[0]?.slice(0, 60))
+  await postTool(h, exec)
+  await postTool(h, exec)
+  const d5 = await h.preStep(agent, 1, 2)
+  const t5 = repeatTexts(d5)[0] ?? ''
+  check('防重复：第 5 次给详细提醒（工具/次数/参数）',
+    repeatTexts(d5).length === 1 && t5.includes('run_code') && t5.includes('连续次数：5') && t5.includes('loop()'), t5.slice(0, 120))
+  for (let i = 0; i < 3; i += 1) await postTool(h, exec)
+  const d8 = await h.preStep(agent, 1, 3)
+  check('防重复：第 8 次再次提醒', repeatTexts(d8).length === 1 && repeatTexts(d8)[0].includes('连续次数：8'), repeatTexts(d8)[0]?.slice(0, 80))
+}
+{
+  // PTC：嵌套调用也会检测，且与直接调用分链
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25i')
+  const direct = toolExec(agent, 'run_code', { code: 'same' })
+  const nested = toolExec(agent, 'read', { path: 'a' }, true)
+  for (let i = 0; i < 5; i += 1) {
+    await postTool(h, direct)
+    await postTool(h, nested)
+  }
+  const d = await h.preStep(agent, 1, 1)
+  const texts = repeatTexts(d)
+  check('防重复：直接调用与嵌套调用分两条链，各自触发',
+    texts.length === 4 && texts.some((t) => t.includes('run_code')) && texts.some((t) => t.includes('read')),
+    JSON.stringify(texts.map((t) => t.slice(0, 40))))
+
+}
+{
+  // 官方 repeat-tool-reminder 已在同一步提醒时不重复注入；嵌套提醒不受影响
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25k')
+  const direct = toolExec(agent, 'run_code', { code: 'same' })
+  for (let i = 0; i < 3; i += 1) await postTool(h, direct)
+  const official = { id: 'o1', role: 'user', source: { kind: 'repeat-tool-reminder' }, content: [{ type: 'text', text: 'official' }] }
+  const d = await h.preStep(agent, 1, 1, [official])
+  check('防重复：官方已提醒的直接调用不重复注入', repeatMsgs(d).length === 0, JSON.stringify(d.messages.map((m) => m.source?.kind)))
+}
+{
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25l')
+  const direct = toolExec(agent, 'run_code', { code: 'same' })
+  const nested = toolExec(agent, 'read', { path: 'a' }, true)
+  for (let i = 0; i < 5; i += 1) {
+    await postTool(h, direct)
+    await postTool(h, nested)
+  }
+  const official = { id: 'o1', role: 'user', source: { kind: 'repeat-tool-reminder' }, content: [{ type: 'text', text: 'official' }] }
+  const d = await h.preStep(agent, 1, 1, [official])
+  const texts = repeatTexts(d)
+  check('防重复：官方提醒不妨碍嵌套调用的提醒',
+    texts.length === 2 && texts.some((t) => t.includes('read')) && !texts.some((t) => t.includes('run_code')),
+    JSON.stringify(texts.map((t) => t.slice(0, 40))))
+}
+{
+  // 同一步重入只重放一次；内部参数不接受用户配置覆盖
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s25m')
+  const exec = toolExec(agent, 'run_code', { code: 'x' })
+  for (let i = 0; i < 3; i += 1) await postTool(h, exec)
+  const first = await h.preStep(agent, 1, 1)
+  const second = await h.preStep(agent, 1, 1)
+  check('防重复：同一步重入不叠加提醒', repeatMsgs(first).length === 1 && repeatMsgs(second).length === 1,
+    repeatMsgs(first).length + '/' + repeatMsgs(second).length)
+
+  // 防重复参数是内部常量：行配置和根级 ck-config 里写同名键都不应生效，也不应报错。
+  const locked = makeHarness({ ckConfig: { loopGuardThresholds: [], loopGuardExclude: ['run_code'], loopGuardNested: false } })
+  apply(locked.ctx, { loopGuardThresholds: [], loopGuardExclude: ['run_code'], loopGuardNested: false })
+  const a2 = makeAgent('s25n')
+  for (let i = 0; i < 3; i += 1) await postTool(locked, toolExec(a2, 'run_code', { code: 'x' }))
+  const d2 = await locked.preStep(a2, 1, 1)
+  check('防重复：内部参数不接受用户配置覆盖，也不会报错', repeatMsgs(d2).length === 1,
+    JSON.stringify(d2.messages.map((m) => m.source?.kind)))
 }
 
 // ---- 输出 ----

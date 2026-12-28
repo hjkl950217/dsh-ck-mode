@@ -2,9 +2,12 @@
 # 预设清单由 DSH 0.4.0-rc.1 的 ptc.patch.yml 复制而来，差异：
 #   1. persona 前缀加入进度汇报协议、按耗时分档的工作约定、可核对的验收要求；
 #   2. tool-todo 的官方提醒在 PTC 根下不触发，清单陈旧提醒由 ck-progress 的 todoRemindAfter 实现；
-#   3. 追加 ck-progress 插件（可见提醒 + 汇报后继续 + 可选硬拦截）；
+#   3. 追加 ck-progress 插件（可见提醒 + 汇报后继续 + 可选硬拦截 + 防重复检测）；
 #   4. 不加入 0.4 新增的 progress-updates 行：CK 的 persona 已有更细的进度协议，
-#      而且该包 0.4 才有，加进来会让 0.3.0-rc.2 宿主挂载预设失败。
+#      而且该包 0.4 才有，加进来会让 0.3.0-rc.2 宿主挂载预设失败；
+#   5. 防重复（防死循环）内置在 ck-progress 里：纯代码检测连续相同调用，
+#      不依赖 0.4 才有的 repeat-tool-reminder，0.3 宿主也能用；参数是插件内部常量，
+#      不占用用户配置。
 #
 # DSH 0.4.0-rc.1 同步（2026-12-28）：
 #   - 移除 0.3.0-rc.3 已删除的 workflow-ptc / tool-workflow 行（它们原本也是 disabled）；

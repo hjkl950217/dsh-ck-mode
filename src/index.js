@@ -16,6 +16,11 @@
  *    任何一条含文字的响应都会把计数清零。
  * 4. 提醒里带上**上一次汇报的节选**并要求只讲增量；模型被提醒后只写文字、
  *    没调工具时，在 `agent/turn-stopping` 补一次 steering 让本轮继续跑，只补一次。
+ * 5. 防重复（吸收自 DSH 0.4 的 repeat-tool-reminder）：在 `tools/post-execute`
+ *    里按「工具名 + 规范化参数」对连续完全相同的调用计数，达到阈值就提醒模型
+ *    换做法。纯代码规则，不靠模型判断；直接调用与程序内部嵌套调用分两条链，
+ *    官方已在同一步提醒过的不重复注入。阈值、排除名单等参数是插件内部常量，
+ *    不占用用户配置。
  *
  * 子代理会话不提醒：子代理的产出由父代理转述，向它要「给用户看的汇报」只会
  * 浪费 token。当前 DSH 版本里团队成员就是子代理，这条过滤同时覆盖团队场景。
@@ -103,6 +108,52 @@ const DEFAULT_DENIAL_REASON = '先向用户汇报进度，再调用工具：用 
   + '现在在做什么、下一步打算做什么。'
 
 /**
+ * 防重复（防死循环）的内部参数，吸收自 DSH 0.4 的 repeat-tool-reminder。
+ * 这些是实现细节，不通过 Loader 行配置或根级 ck-config 暴露；需要调整时直接改这里。
+ */
+const LOOP_GUARD = {
+  /** 连续相同调用的计数达到这些值时提醒；空数组表示关闭。 */
+  thresholds: [3, 5, 8],
+  /** 只跟踪这些工具名模式；空数组表示全部跟踪。 */
+  include: [],
+  /** 这些工具名模式不参与计数，也不打断链。 */
+  exclude: ['todo_write', 'team_task_update', 'update_goal'],
+  /** 这些工具成功调用后清空链（等待、取任务结果、问用户都会改变状态）。 */
+  restartAfter: ['wait_agent', 'job_output', 'ask_user_question'],
+  /** 详细提醒里引用参数的最大字符数。 */
+  previewChars: 500,
+  /** 是否也跟踪程序内部的嵌套调用；PTC 根下模型直接发起的只有 run_code。 */
+  nested: true,
+}
+
+/** 防重复提醒的固定开头。 */
+const LOOP_GUARD_HEAD = '【防重复提醒 · 来自 Harness 的自动提醒，不是用户的新指令】'
+
+/** 首次达到阈值时的提醒：只讲规则，不点名工具。 */
+const LOOP_GUARD_GENTLE = LOOP_GUARD_HEAD
+  + '\n你已经连续用完全相同的参数调用了同一个工具。'
+  + '先仔细看上一次的结果再决定下一步：任务还没完成，就换一个做法或换一组参数，不要原样再调一遍。'
+
+/**
+ * 后续阈值时的详细提醒：点名工具、连续次数和参数，要求换做法或收尾。
+ * @param {string} toolName - 工具名。
+ * @param {number} count - 连续相同调用的次数。
+ * @param {string} preview - 规范化参数的截断预览。
+ */
+function loopGuardDetailed(toolName, count, preview) {
+  return LOOP_GUARD_HEAD
+    + '\n检测到重复的工具调用：\n'
+    + `- 工具：${toolName}\n`
+    + `- 连续次数：${count}\n`
+    + `- 参数：${preview}\n`
+    + '这些重复调用没有带来新进展。不要再用完全相同的参数调用这个工具；'
+    + '先检查最新结果，换一个动作、换一组参数，或者在证据已经足够时结束任务。'
+}
+
+/** 防重复提醒消息的 source.kind。 */
+const LOOP_GUARD_KIND = 'ck-repeat-reminder'
+
+/**
  * 读取一个配置字段。Loader 传进来的可能是普通值，也可能是 `.volatile()` 惰性包装，
  * 两种形状都接受。
  * @param {object|undefined} config - 行配置。
@@ -139,6 +190,51 @@ function digestReport(text, limit) {
 /** 为一处助手响应的可见内容做判定结果。 */
 function emptyAttempt() {
   return { text: '', toolCall: false }
+}
+
+/**
+ * 深排序一个 JSON 值，让只有属性顺序不同的两组参数得到同一个规范化结果。
+ * 参数来自循环解析后的 JSON，值域就是 JSON，不需要处理 bigint 或循环引用。
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function sortJsonValue(value) {
+  if (Array.isArray(value)) return value.map(sortJsonValue)
+  if (value !== null && typeof value === 'object') {
+    /** @type {Record<string, unknown>} */
+    const sorted = {}
+    for (const key of Object.keys(value).sort()) sorted[key] = sortJsonValue(value[key])
+    return sorted
+  }
+  return value
+}
+
+/**
+ * 工具参数的规范字符串：深排序后序列化。
+ * @param {unknown} value
+ */
+function canonicalizeArgs(value) {
+  return JSON.stringify(sortJsonValue(value))
+}
+
+/**
+ * 把 `*` 通配的模式编译成整串匹配的正则；其余正则元字符按字面量处理。
+ * @param {string} pattern
+ */
+function wildcardPattern(pattern) {
+  const escaped = String(pattern).replace(/[|\\{}()[\]^$+?.]/g, '\\$&')
+  return new RegExp(`^${escaped.replaceAll('*', '.*')}$`)
+}
+
+/**
+ * 详细提醒里引用参数：超长时只保留开头，并标注省略了多少字符。
+ * 只截断给模型看的文案，链的比较始终使用完整规范串。
+ * @param {string} canonical
+ * @param {number} cap
+ */
+function previewArgs(canonical, cap) {
+  if (canonical.length <= cap) return canonical
+  return `${canonical.slice(0, cap)}… (+${canonical.length - cap} more chars)`
 }
 
 /** 为一个 Agent 建立状态。 */
@@ -199,6 +295,14 @@ export function apply(ctx, config) {
   const denialReason = String(setting('denialReason', DEFAULT_DENIAL_REASON))
   const extraInstructions = String(setting('extraInstructions', DEFAULTS.extraInstructions)).trim()
   const todoRemindAfter = Math.max(0, Math.trunc(setting('todoRemindAfter', DEFAULTS.todoRemindAfter)))
+  // 防重复参数是内部常量：不从 Loader 行配置或根级 ck-config 读取，不占用用户配置项。
+  const loopThresholds = [...LOOP_GUARD.thresholds]
+  const loopThresholdSet = new Set(loopThresholds)
+  const loopInclude = LOOP_GUARD.include.map(wildcardPattern)
+  const loopExclude = LOOP_GUARD.exclude.map(wildcardPattern)
+  const loopRestartAfter = LOOP_GUARD.restartAfter.map(wildcardPattern)
+  const loopPreviewChars = LOOP_GUARD.previewChars
+  const loopNested = LOOP_GUARD.nested
 
   /** @type {WeakMap<object, ReturnType<typeof createState>>} */
   const states = new WeakMap()
@@ -289,6 +393,73 @@ export function apply(ctx, config) {
     if (agent === undefined || agent === null) return false
     if (isSubagent(agent) && !includeSubagents) return false
     return true
+  }
+
+  /**
+   * 防重复链状态：按 agent 记录模型直接调用（direct）与程序内部嵌套调用（nested）
+   * 两条独立的链，以及等待下一步注入的提醒。
+   * @type {WeakMap<object, { direct: { key: string, count: number } | undefined, nested: { key: string, count: number } | undefined, pending: Array<{ text: string, nested: boolean }>, injectedFor: string, stepReminders: string[] }>}
+   */
+  const loopStates = new WeakMap()
+
+  /** 取一个 agent 的防重复状态。 */
+  const loopStateOf = (agent) => {
+    let ls = loopStates.get(agent)
+    if (ls === undefined) {
+      ls = { direct: undefined, nested: undefined, pending: [], injectedFor: '', stepReminders: [] }
+      loopStates.set(agent, ls)
+    }
+    return ls
+  }
+
+  /** 清空一个 agent 的防重复链与待注入提醒。 */
+  const resetLoopGuard = (agent) => {
+    const ls = loopStates.get(agent)
+    if (ls === undefined) return
+    ls.direct = undefined
+    ls.nested = undefined
+    ls.pending = []
+    ls.injectedFor = ''
+    ls.stepReminders = []
+  }
+
+  /** 工具名是否匹配任意一个通配模式。 */
+  const matchesAny = (patterns, toolName) => patterns.some((pattern) => pattern.test(toolName))
+
+  /**
+   * 记录一次工具调用并推进对应的链；达到阈值时把提醒排进待注入队列。
+   * 直接调用与嵌套调用分开计数：PTC 根下模型直接发起的只有 run_code，
+   * 它内部的真实工具调用是嵌套调用，两条链互不打断。
+   * @param {object} exec
+   * @param {object} result
+   */
+  const observeLoopGuard = (exec, result) => {
+    if (loopThresholds.length === 0) return
+    const agent = exec?.agent
+    if (agent === undefined || agent === null) return
+    const nested = exec.parent !== undefined
+    if (nested && !loopNested) return
+    const toolName = typeof exec.name === 'string' ? exec.name : ''
+    if (toolName === '') return
+    const ls = loopStateOf(agent)
+    const slot = nested ? 'nested' : 'direct'
+    // 等待、取任务结果、问用户等成功调用会改变状态：清空这条链，不计数。
+    if (result?.isError !== true && matchesAny(loopRestartAfter, toolName)) {
+      ls[slot] = undefined
+      return
+    }
+    if (loopInclude.length > 0 && !matchesAny(loopInclude, toolName)) return
+    if (matchesAny(loopExclude, toolName)) return
+    const canonical = canonicalizeArgs(exec.arguments)
+    const key = JSON.stringify([toolName, canonical])
+    const chain = ls[slot]
+    const count = chain !== undefined && chain.key === key ? chain.count + 1 : 1
+    ls[slot] = { key, count }
+    if (!loopThresholdSet.has(count)) return
+    const text = count === loopThresholds[0]
+      ? LOOP_GUARD_GENTLE
+      : loopGuardDetailed(toolName, count, previewArgs(canonical, loopPreviewChars))
+    ls.pending.push({ text, nested })
   }
 
   /**
@@ -413,6 +584,42 @@ export function apply(ctx, config) {
     }
     if (messages === decision.messages) return decision
     return { ...decision, messages }
+  })
+
+  // 防重复（吸收自官方 repeat-tool-reminder）：在 tools/post-execute 里做确定性计数，
+  // 只记录、不否决。提醒留给下一步 pre-step 注入，这样能先看官方是否已经在同一步提醒过。
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    observeLoopGuard(exec, result)
+    return next()
+  })
+
+  // 防重复提醒注入：真实 user 消息。用户发来新消息会清空两条链；官方
+  // repeat-tool-reminder 已在同一步提醒过的直接调用不再重复注入，嵌套调用照常提醒。
+  ctx.on('agent/pre-step', async ({ agent, messages, turn, step }, next) => {
+    if (Array.isArray(messages) && messages.some((message) => message?.source?.kind === 'user')) {
+      resetLoopGuard(agent)
+    }
+    const decision = await next()
+    if (agent === undefined || agent === null) return decision
+    if (decision === undefined || decision.kind !== 'enter') return decision
+    const ls = loopStateOf(agent)
+    const stepKey = `${turn}:${step}`
+    if (ls.injectedFor !== stepKey) {
+      ls.injectedFor = stepKey
+      const baseMessages = decision.messages ?? []
+      const officialReminded = baseMessages.some((message) => message?.source?.kind === 'repeat-tool-reminder')
+      ls.stepReminders = ls.pending.splice(0)
+        .filter((item) => !(officialReminded && item.nested === false))
+        .map((item) => item.text)
+    }
+    if (ls.stepReminders.length === 0) return decision
+    return {
+      ...decision,
+      messages: [
+        ...(decision.messages ?? []),
+        ...ls.stepReminders.map((text) => userMessage(text, LOOP_GUARD_KIND)),
+      ],
+    }
   })
 
   // 听会话日志：todo/write 重置计数，assistant/message 累加。
