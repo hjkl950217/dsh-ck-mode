@@ -424,6 +424,10 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   const extra = h.sections.find((s) => s.name === 'ck-progress:extra-instructions')
   check('配置项注册了额外指令 section', extra !== undefined)
   check('额外指令文本正确', extra?.text() === '思考时使用简体中文', String(extra?.text?.()))
+  // DSH 0.4.0-rc.1 的 section 按 order 升序渲染（comparePromptSections：a.order - b.order），
+  // 官方最靠前的固定槽位 harness:identity 是 -1000，persona prefix 是 0；
+  // 小于 -1000 才能保证这段指令最先渲染。
+  check('额外指令 order 小于 -1000，保证最先渲染', typeof extra?.order === 'number' && extra.order < -1000, String(extra?.order))
 }
 {
   const h = makeHarness()
@@ -508,6 +512,7 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   check('默认 repeatInterval=8 时再隔 8 步重复提醒', injected(d12).includes('进度提醒'))
   const extra = h.sections.find((s) => s.name === 'ck-progress:extra-instructions')
   check('默认注册中文思考指令', extra?.text() === '思考时**必须**使用简体中文!', String(extra?.text?.()))
+  check('默认指令 order 同样小于 -1000', typeof extra?.order === 'number' && extra.order < -1000, String(extra?.order))
 }
 
 // ---- 24. 预设清单与 DSH 0.4.0-rc.1 兼容 ----
@@ -524,7 +529,8 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
     && body.includes('\n          - id: tool-subagent\n')
     && body.includes('\n          - id: tool-subagent-fork\n'))
   check('预设保留 ck-progress 与根级 ck-config 行', /id: ck-progress/.test(body) && /id: ck-config/.test(body))
-  check('engines.dsh 同时覆盖 0.3.0-rc.2 与 0.4.0-rc.1', pkg.engines.dsh === '>=0.3.0-rc.2 <0.5.0-0', String(pkg.engines.dsh))
+  // 上限已移除：版本超出已验证范围时由运行时门控回退 PTC，而不是被 DSH 整体拒绝。
+  check('engines.dsh 保留 0.3.0-rc.2 下界且无上界', pkg.engines.dsh === '>=0.3.0-rc.2', String(pkg.engines.dsh))
   check('不引入 0.4 才有的 progress-updates 行（保持 0.3 兼容）', !/dsh-progress-updates/.test(body))
 }
 
@@ -713,6 +719,124 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
     JSON.stringify(d2.messages.map((m) => m.source?.kind)))
 }
 
+// ---- 26. 版本门控与回退（fallback-preset / fallback-notice）----
+{
+  const { ckSupported, buildFallbackPresetDefinition } = await import(new URL('../src/fallback-preset.js', import.meta.url).href)
+  const { attachFallbackNotice, FALLBACK_NOTICE_TEXT } = await import(new URL('../src/fallback-notice.js', import.meta.url).href)
+
+  check('版本门控：0.3.x / 0.4.x 在范围内（含 rc）',
+    ckSupported('0.4.0-rc.1') === true && ckSupported('0.3.5') === true && ckSupported('0.4.9') === true, '')
+  check('版本门控：0.5.0 及以上超出范围',
+    ckSupported('0.5.0') === false && ckSupported('0.5.0-rc.1') === false && ckSupported('1.0.0') === false, '')
+  check('版本门控：无 runtimeVersion 视为范围内', ckSupported(undefined) === true, '')
+
+  // 造一个假 installAnchor，验证读不到官方清单时优雅降级不抛错
+  const built = buildFallbackPresetDefinition({ runtimeVersion: '0.5.0', installAnchor: 'E:/not-exist/@deepseek-ai/dsh/package.json' })
+  check('回退定义：官方清单读不到时返回 error 而不抛', built.definition === undefined && typeof built.error === 'string', built.error ?? '')
+
+  // 真实读官方清单（要求本机存在 DSH 安装；不存在时跳过）
+  const anchor = 'C:/Users/gt/AppData/Local/Programs/DeepSeekRuntime/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json'
+  const fs = await import('node:fs')
+  if (fs.existsSync(anchor)) {
+    const real = buildFallbackPresetDefinition({ installAnchor: anchor })
+    check('回退定义：能读到官方 PTC 清单且 id 为 ck',
+      real.definition?.id === 'ck' && Array.isArray(real.definition?.plugins) && real.definition.plugins.length > 0,
+      real.error ?? String(real.definition?.plugins?.length ?? 'no plugins'))
+    check('回退定义：!!js 表达式保留为 __jsExpr 对象',
+      real.definition?.plugins?.some((row) => row?.disabled && typeof row.disabled === 'object' && typeof row.disabled.__jsExpr === 'string') === true, '')
+  } else {
+    check('回退定义：本机无 DSH 安装，跳过真实清单读取', true, 'WAIVED')
+  }
+
+  // 回退提示语：主会话最终回复（无工具调用、stop）在 finish 前被追加文本块
+  const collect = []
+  const noticeCtx = {
+    sessions: { get: (id) => (id === 'main' ? { header: { origin: 'user' } } : id === 'sub' ? { header: { origin: 'subagent' } } : undefined) },
+    on(name, fn) { collect.push([name, fn]) },
+  }
+  attachFallbackNotice(noticeCtx)
+  const [evt, listener] = collect[0]
+  check('提示语：注册的是 llm/stream 监听', evt === 'llm/stream' && typeof listener === 'function', String(evt))
+
+  const streamFor = async (sessionId, chunks) => {
+    const factory = () => (async function* () { for (const c of chunks) yield c })()
+    const it = listener({ purpose: undefined, sessionId }, factory)
+    const out = []
+    for await (const c of it) out.push(c)
+    return out
+  }
+  const finalChunks = [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: '做完了' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '做完了' } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+  const out1 = await streamFor('main', finalChunks)
+  const injectedIdx = out1.findIndex((c) => c.type === 'block-start' && c.index === 1)
+  check('提示语：最终回复 stop 前注入 text 块，finish 在其后',
+    injectedIdx >= 0
+    && out1[injectedIdx + 1]?.type === 'text-delta' && out1[injectedIdx + 1].text.includes(FALLBACK_NOTICE_TEXT)
+    && out1[injectedIdx + 2]?.type === 'block-end'
+    && out1[out1.length - 1]?.type === 'finish',
+    JSON.stringify(out1.map((c) => c.type)))
+
+  const toolChunks = [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'c1', argumentsDelta: '{}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c1', name: 'run_code', arguments: '{}' } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+  const out2 = await streamFor('main', toolChunks)
+  check('提示语：有工具调用的步不注入', !out2.some((c) => c.type === 'text-delta'), JSON.stringify(out2.map((c) => c.type)))
+
+  const subOut = await streamFor('sub', finalChunks)
+  check('提示语：子代理会话不注入', !subOut.some((c) => c.type === 'text-delta' && String(c.text).includes(FALLBACK_NOTICE_TEXT)), JSON.stringify(subOut.map((c) => c.type)))
+
+  const auxIt = listener({ purpose: 'compaction', sessionId: 'main' }, () => (async function* () { yield { type: 'text-delta', index: 0, text: 'x' }; yield { type: 'finish', reason: { kind: 'stop' } } })())
+  const aux = []
+  for await (const c of auxIt) aux.push(c)
+  check('提示语：辅助请求（purpose 存在）不注入', !aux.some((c) => c.type === 'text-delta' && String(c.text).includes(FALLBACK_NOTICE_TEXT)), JSON.stringify(aux.map((c) => c.type)))
+}
+// ---- 27. config.js 集成：超范围注册回退预设并挂提示语；范围内不动 ----
+{
+  const fs = await import('node:fs')
+  const { apply: applyConfig } = await import(new URL('../src/config.js', import.meta.url).href)
+  const makeCtx = (runtimeVersion, installAnchor) => {
+    const state = { registered: [], events: [], provided: [], warns: [] }
+    const ctx = {
+      get(name) { return name === 'profileContext' ? { runtimeVersion, installAnchor } : undefined },
+      provide(name, value) { state.provided.push([name, value]) },
+      on(name, fn) { state.events.push([name, fn]) },
+      logger: { warn(m) { state.warns.push(m) } },
+      agentPresets: { async register(def) { state.registered.push(def); return async () => {} } },
+      sessions: { get() { return undefined } },
+    }
+    return { ctx, state }
+  }
+
+  // 范围内：0.4.0-rc.1 不注册回退、不挂监听，但 ckConfig 照常提供
+  const inRange = makeCtx('0.4.0-rc.1', undefined)
+  applyConfig(inRange.ctx, { remindAfter: 3 })
+  check('config 集成：范围内不注册回退预设、不挂 llm/stream',
+    inRange.state.registered.length === 0 && inRange.state.events.length === 0 && inRange.state.provided.some(([n]) => n === 'ckConfig'),
+    JSON.stringify({ reg: inRange.state.registered.length, ev: inRange.state.events.length }))
+
+  // 超范围：0.5.0 + 真实 anchor → 注册 ck 回退预设并挂 llm/stream
+  const anchor = process.env.CK_TEST_ANCHOR
+  if (typeof anchor === 'string' && anchor !== '' && fs.existsSync(anchor)) {
+    const outRange = makeCtx('0.5.0', anchor)
+    applyConfig(outRange.ctx, { remindAfter: 3 })
+    await new Promise((r) => setTimeout(r, 10))
+    check('config 集成：超范围注册 ck 回退预设（PTC 清单）',
+      outRange.state.registered.length === 1 && outRange.state.registered[0].id === 'ck' && Array.isArray(outRange.state.registered[0].plugins) && outRange.state.registered[0].plugins.length > 0,
+      JSON.stringify(outRange.state.registered.map((d) => d.id + ':' + (d.plugins?.length ?? 0))))
+    check('config 集成：超范围挂上 llm/stream 提示语监听',
+      outRange.state.events.some(([n]) => n === 'llm/stream'),
+      JSON.stringify(outRange.state.events.map(([n]) => n)))
+  } else {
+    check('config 集成：未提供 CK_TEST_ANCHOR，跳过真实清单用例', true, 'WAIVED')
+  }
+}
 // ---- 输出 ----
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {

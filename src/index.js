@@ -691,13 +691,20 @@ export function apply(ctx, config) {
     text: () => '',
   })
 
-  // 配置项 extraInstructions：非空时作为 CK 模式系统提示词的一个 section 追加进去。
+  // 配置项 extraInstructions：非空时作为 CK 模式系统提示词的一个 section 注册，
+  // 并且必须排在系统提示词的最前面（最先渲染）。
   // section 注册在 CK 预设自己的 scope 里，只影响 CK 模式；
   // 不改 src/cordis.patch.yml 的源码 persona，在 profile 里覆盖 ck-progress 行的 config 即可生效。
+  // 排序依据（DSH 0.4.0-rc.1 @deepseek-ai/dsh-system-prompt）：
+  //   - section 按 order 升序渲染，order 越小越靠前（comparePromptSections：a.order - b.order）；
+  //   - 官方最靠前的固定槽位是 harness:identity（order=-1000），persona prefix 是 order=0 的
+  //     deployment:persona-prefix section；全部内置 section 中没有比 -1000 更小的 order。
+  // 所以这里用 -2000：比 harness:identity 还靠前，让这段指令最先出现，
+  // 避免中文指令夹在大段英文 persona/工具说明之后显得割裂。
   if (extraInstructions !== '') {
     ctx.systemPrompt.section({
       name: 'ck-progress:extra-instructions',
-      order: 100,
+      order: -2000,
       interpolate: false,
       text: () => extraInstructions,
     })
