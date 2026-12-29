@@ -1,6 +1,6 @@
 {
   "name": "dsh-ck-mode",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "CK 模式：DeepSeek Harness 的会话模式，让模型干活时持续汇报进度，工具调用沿用 PTC 的程序方式。",
   "license": "SEE LICENSE IN LICENSE",
   "author": "长空X",
@@ -31,6 +31,10 @@
   "files": [
     "src/index.js",
     "src/config.js",
+    "src/preset-derive.js",
+    "src/persona.js",
+    "src/filler.js",
+    "src/turn-guard.js",
     "src/fallback-preset.js",
     "src/fallback-notice.js",
     "src/cordis.patch.yml",
@@ -38,7 +42,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node test/ck-progress-selftest.mjs"
+    "test": "node test/ck-progress-selftest.mjs && node test/filler-selftest.mjs && node test/turn-guard-selftest.mjs && node test/preset-derive-selftest.mjs"
   },
   "engines": {
     "node": ">=20",

@@ -515,23 +515,48 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   check('默认指令 order 同样小于 -1000', typeof extra?.order === 'number' && extra.order < -1000, String(extra?.order))
 }
 
-// ---- 24. 预设清单与 DSH 0.4.0-rc.1 兼容 ----
+// ---- 24. bundle 只保留 ck-config 行；预设由 config.js 运行时从官方 PTC 派生 ----
 {
   const fs = await import('node:fs')
   const patch = fs.readFileSync(new URL('../src/cordis.patch.yml', import.meta.url), 'utf8')
-  // 只看实际配置行，注释里会提到被移除的旧插件名。
+  // 只看实际配置行，注释里会提到派生来源与旧插件名。
   const body = patch.split('\n').filter((line) => !line.trim().startsWith('#')).join('\n')
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  check('预设不再引用已移除的 workflow 插件', !/dsh-workflow-ptc|dsh-tool-workflow/.test(body))
-  check('预设不再保留 workflowEngine 隔离', !/workflowEngine/.test(body))
-  check('subagent 工具回到顶层，不再包在 delegation 分组里',
-    !/id: delegation/.test(body)
-    && body.includes('\n          - id: tool-subagent\n')
-    && body.includes('\n          - id: tool-subagent-fork\n'))
-  check('预设保留 ck-progress 与根级 ck-config 行', /id: ck-progress/.test(body) && /id: ck-config/.test(body))
-  // 上限已移除：版本超出已验证范围时由运行时门控回退 PTC，而不是被 DSH 整体拒绝。
+  check('bundle 不再含静态 preset-ck 行', !/preset-ck/.test(body) && !/dsh-agent-preset/.test(body))
+  check('bundle 不再含静态 plugins 清单', !/plugins:/.test(body))
+  check('bundle 不再引用 workflow / progress-updates 插件', !/dsh-workflow-ptc|dsh-tool-workflow|dsh-progress-updates|workflowEngine/.test(body))
+  check('bundle 只保留根级 ck-config 行', /- insert:/.test(body) && /id: ck-config/.test(body) && /name: 'dsh-ck-mode\/config'/.test(body))
+  check('ck-config 参数保留（remindAfter / todoRemindAfter / extraInstructions）',
+    /remindAfter: 3/.test(body) && /todoRemindAfter: 5/.test(body) && /extraInstructions: '思考时\*\*必须\*\*使用简体中文!'/.test(body))
   check('engines.dsh 保留 0.3.0-rc.2 下界且无上界', pkg.engines.dsh === '>=0.3.0-rc.2', String(pkg.engines.dsh))
-  check('不引入 0.4 才有的 progress-updates 行（保持 0.3 兼容）', !/dsh-progress-updates/.test(body))
+  // 派生结果满足 CK 差异：内置 fixture（贴近 0.4 形状的简化清单，含 progress-updates 与 !!js 节点）。
+  const { deriveCkPlugins, CK_PRESET_META } = await import(new URL('../src/preset-derive.js', import.meta.url).href)
+  const { CK_PERSONA_PREFIX } = await import(new URL('../src/persona.js', import.meta.url).href)
+  const fixture = [
+    { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'You are a coding agent powered by the {{model}} model.' } },
+    { id: 'progress-updates', name: '@deepseek-ai/dsh-progress-updates' },
+    { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash', disabled: { __jsExpr: "process.platform === 'win32'" } },
+    { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
+    { id: 'tool-registry-ptc', name: '@deepseek-ai/dsh-tool-registry-ptc' },
+    { id: 'present', name: '@deepseek-ai/dsh-tool-present' },
+  ]
+  const derived = deriveCkPlugins(fixture)
+  const persona = derived.find((r) => r.id === 'persona')
+  check('派生：persona 前缀替换为 CK 文案（含 {{model}} 与中文协议）',
+    persona?.config?.prefix === CK_PERSONA_PREFIX
+    && CK_PERSONA_PREFIX.includes('{{model}}') && CK_PERSONA_PREFIX.includes('边做边说'))
+  check('派生：progress-updates 行被移除', !derived.some((r) => r.id === 'progress-updates'))
+  const todo = derived.find((r) => r.id === 'tool-todo')
+  check('派生：tool-todo 关闭官方提醒并保留官方字段',
+    todo?.config?.allowParallelInProgress === true && todo?.config?.reminder?.enabled === false)
+  const regIdx = derived.findIndex((r) => r.id === 'tool-registry-ptc')
+  check('派生：ck-progress 紧跟 tool-registry-ptc 之后',
+    regIdx >= 0 && derived[regIdx + 1]?.id === 'ck-progress' && derived[regIdx + 1]?.name === 'dsh-ck-mode')
+  check('派生：__jsExpr 节点原样保留',
+    JSON.stringify(derived.find((r) => r.id === 'tool-bash')?.disabled) === JSON.stringify({ __jsExpr: "process.platform === 'win32'" }))
+  check('派生：其余行 id 与顺序不变',
+    JSON.stringify(derived.map((r) => r.id)) === JSON.stringify(['persona', 'tool-bash', 'tool-todo', 'tool-registry-ptc', 'ck-progress', 'present']))
+  check('派生：预设元信息 id/name/order', CK_PRESET_META.id === 'ck' && CK_PRESET_META.name === 'CK 模式' && CK_PRESET_META.order === 6)
 }
 
 
@@ -734,10 +759,18 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   const built = buildFallbackPresetDefinition({ runtimeVersion: '0.5.0', installAnchor: 'E:/not-exist/@deepseek-ai/dsh/package.json' })
   check('回退定义：官方清单读不到时返回 error 而不抛', built.definition === undefined && typeof built.error === 'string', built.error ?? '')
 
-  // 真实读官方清单（要求本机存在 DSH 安装；不存在时跳过）
-  const anchor = 'C:/Users/gt/AppData/Local/Programs/DeepSeekRuntime/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json'
+  // 真实读官方清单（要求本机存在 DSH 安装；不存在时跳过）。
+  // 安装目录曾从 DeepSeekRuntime 改名为 DeepSeek Harness，新旧路径都试；也尊重 CK_TEST_ANCHOR。
   const fs = await import('node:fs')
-  if (fs.existsSync(anchor)) {
+  const anchor = [
+    process.env.CK_TEST_ANCHOR,
+    'C:/Users/gt/AppData/Local/Programs/DeepSeekRuntime/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json',
+    'C:/Users/gt/AppData/Local/Programs/DeepSeek Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json',
+  ].find((a) => {
+    if (typeof a !== 'string' || a === '') return false
+    try { return fs.existsSync(a) } catch { return false }
+  })
+  if (anchor !== undefined) {
     const real = buildFallbackPresetDefinition({ installAnchor: anchor })
     check('回退定义：能读到官方 PTC 清单且 id 为 ck',
       real.definition?.id === 'ck' && Array.isArray(real.definition?.plugins) && real.definition.plugins.length > 0,
@@ -797,45 +830,165 @@ const check = (name, ok, detail) => results.push({ name, ok, detail: detail ?? '
   for await (const c of auxIt) aux.push(c)
   check('提示语：辅助请求（purpose 存在）不注入', !aux.some((c) => c.type === 'text-delta' && String(c.text).includes(FALLBACK_NOTICE_TEXT)), JSON.stringify(aux.map((c) => c.type)))
 }
-// ---- 27. config.js 集成：超范围注册回退预设并挂提示语；范围内不动 ----
+// ---- 27. config.js 集成：范围内注册 ck 派生预设；超范围挂提示语并注册回退 ----
 {
   const fs = await import('node:fs')
   const { apply: applyConfig } = await import(new URL('../src/config.js', import.meta.url).href)
-  const makeCtx = (runtimeVersion, installAnchor) => {
-    const state = { registered: [], events: [], provided: [], warns: [] }
+  const ptcYaml = [
+    '- id: persona',
+    "  name: '@deepseek-ai/dsh-persona'",
+    '  config:',
+    '    prefix: You are a coding agent.',
+    '- id: progress-updates',
+    "  name: '@deepseek-ai/dsh-progress-updates'",
+    '- id: tool-todo',
+    "  name: '@deepseek-ai/dsh-tool-todo'",
+    '  config:',
+    '    allowParallelInProgress: true',
+    '- id: tool-registry-ptc',
+    "  name: '@deepseek-ai/dsh-tool-registry-ptc'",
+  ].join('\n')
+  const makeCtx = (runtimeVersion, installAnchor, options = {}) => {
+    const state = { registered: [], events: [], provided: [], warns: [], effectDisposer: undefined, unregistered: 0 }
+    const agentPresets = {
+      async register(def) { state.registered.push(def); return async () => { state.unregistered += 1 } },
+    }
+    if (typeof options.readDocument === 'function') agentPresets.readDocument = options.readDocument
     const ctx = {
       get(name) { return name === 'profileContext' ? { runtimeVersion, installAnchor } : undefined },
       provide(name, value) { state.provided.push([name, value]) },
       on(name, fn) { state.events.push([name, fn]) },
       logger: { warn(m) { state.warns.push(m) } },
-      agentPresets: { async register(def) { state.registered.push(def); return async () => {} } },
+      agentPresets,
       sessions: { get() { return undefined } },
     }
+    if (options.effect) ctx.effect = (execute) => { void Promise.resolve(execute()).then((d) => { state.effectDisposer = d }) }
     return { ctx, state }
   }
+  const waitUntil = async (cond) => {
+    for (let i = 0; i < 50 && !cond(); i += 1) await new Promise((r) => setTimeout(r, 10))
+    return cond()
+  }
 
-  // 范围内：0.4.0-rc.1 不注册回退、不挂监听，但 ckConfig 照常提供
-  const inRange = makeCtx('0.4.0-rc.1', undefined)
+  // 范围内：0.4.0-rc.1 + readDocument → 注册 ck 派生预设，不挂 llm/stream。
+  const inRange = makeCtx('0.4.0-rc.1', undefined, { readDocument: async () => ({ agentPreset: 'ptc', content: ptcYaml }), effect: true })
   applyConfig(inRange.ctx, { remindAfter: 3 })
-  check('config 集成：范围内不注册回退预设、不挂 llm/stream',
-    inRange.state.registered.length === 0 && inRange.state.events.length === 0 && inRange.state.provided.some(([n]) => n === 'ckConfig'),
-    JSON.stringify({ reg: inRange.state.registered.length, ev: inRange.state.events.length }))
+  check('config 集成：范围内提供 ckConfig 服务', await waitUntil(() => inRange.state.provided.some(([n]) => n === 'ckConfig')))
+  check('config 集成：范围内注册 ck 派生预设（readDocument 来源）',
+    await waitUntil(() => inRange.state.registered.length === 1)
+    && inRange.state.registered[0]?.id === 'ck' && inRange.state.registered[0]?.name === 'CK 模式'
+    && !inRange.state.registered[0]?.plugins.some((r) => r.id === 'progress-updates')
+    && inRange.state.registered[0]?.plugins.some((r) => r.id === 'ck-progress')
+    && String(inRange.state.registered[0]?.plugins[0]?.config?.prefix).includes('边做边说'),
+    JSON.stringify(inRange.state.registered.map((d) => d.id + ':' + (d.plugins?.length ?? 0))))
+  check('config 集成：范围内不挂 llm/stream 提示语', !inRange.state.events.some(([n]) => n === 'llm/stream'))
+  check('config 集成：范围内无告警', inRange.state.warns.length === 0, JSON.stringify(inRange.state.warns))
+  check('config 集成：effect 清理链可用（unregister 已登记，调用即注销）',
+    await waitUntil(() => typeof inRange.state.effectDisposer === 'function')
+    && (inRange.state.effectDisposer(), inRange.state.unregistered === 1),
+    JSON.stringify({ disposer: typeof inRange.state.effectDisposer, unregistered: inRange.state.unregistered }))
 
-  // 超范围：0.5.0 + 真实 anchor → 注册 ck 回退预设并挂 llm/stream
-  const anchor = process.env.CK_TEST_ANCHOR
-  if (typeof anchor === 'string' && anchor !== '' && fs.existsSync(anchor)) {
+  // 超范围：0.5.0 + 真实清单 → 挂 llm/stream 并注册 PTC 回退预设。
+  const realAnchor = 'C:/Users/gt/AppData/Local/Programs/DeepSeek Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json'
+  const envAnchor = process.env.CK_TEST_ANCHOR
+  const anchor = [envAnchor, realAnchor].find((a) => {
+    if (typeof a !== 'string' || a === '') return false
+    try { return fs.existsSync(a) } catch { return false }
+  })
+  if (anchor !== undefined) {
     const outRange = makeCtx('0.5.0', anchor)
     applyConfig(outRange.ctx, { remindAfter: 3 })
-    await new Promise((r) => setTimeout(r, 10))
-    check('config 集成：超范围注册 ck 回退预设（PTC 清单）',
-      outRange.state.registered.length === 1 && outRange.state.registered[0].id === 'ck' && Array.isArray(outRange.state.registered[0].plugins) && outRange.state.registered[0].plugins.length > 0,
+    check('config 集成：超范围挂上 llm/stream 提示语监听', await waitUntil(() => outRange.state.events.some(([n]) => n === 'llm/stream')))
+    check('config 集成：超范围注册 ck 回退预设（PTC 清单，name 含 PTC 回退）',
+      await waitUntil(() => outRange.state.registered.length === 1)
+      && outRange.state.registered[0]?.id === 'ck' && String(outRange.state.registered[0]?.name).includes('PTC 回退')
+      && Array.isArray(outRange.state.registered[0]?.plugins) && outRange.state.registered[0].plugins.length > 0,
       JSON.stringify(outRange.state.registered.map((d) => d.id + ':' + (d.plugins?.length ?? 0))))
-    check('config 集成：超范围挂上 llm/stream 提示语监听',
-      outRange.state.events.some(([n]) => n === 'llm/stream'),
-      JSON.stringify(outRange.state.events.map(([n]) => n)))
   } else {
-    check('config 集成：未提供 CK_TEST_ANCHOR，跳过真实清单用例', true, 'WAIVED')
+    check('config 集成：未提供可用 anchor，跳过超范围真实清单用例', true, 'WAIVED')
   }
+}
+// ---- 28. 接线：反水话不重置沉默、硬拦截不认水话、收尾守卫 verifyGate 开关 ----
+{
+  // 水话（≤28 字符短过渡语）不算汇报：连续 3 步「好的」后仍应触发进度提醒。
+  const h = makeHarness()
+  apply(h.ctx, {})
+  const agent = makeAgent('s28a')
+  await textStep(h, agent, 1, 1, '好的')
+  await textStep(h, agent, 1, 2, '让我看看')
+  await textStep(h, agent, 1, 3, 'let me check')
+  const d4 = await h.preStep(agent, 1, 4)
+  check('接线：连续水话不重置沉默计数（第 4 步仍提醒）', injected(d4).includes('进度提醒'), injected(d4).slice(0, 40))
+
+  // 实质汇报会清零沉默。
+  const h2 = makeHarness()
+  apply(h2.ctx, {})
+  const a2 = makeAgent('s28b')
+  await silentStep(h2, a2, 1, 1)
+  await silentStep(h2, a2, 1, 2)
+  await textStep(h2, a2, 1, 3, '已定位到 src/index.js 的 settleResponse，下一步改成实质汇报判定。')
+  await silentStep(h2, a2, 1, 4)
+  const d5 = await h2.preStep(a2, 1, 5)
+  check('接线：实质汇报会清零沉默计数', injected(d5) === '', injected(d5).slice(0, 40))
+
+  // 水话不当作「上一次汇报」节选。
+  const h3 = makeHarness()
+  apply(h3.ctx, {})
+  const a3 = makeAgent('s28c')
+  await silentStep(h3, a3, 1, 1)
+  await silentStep(h3, a3, 1, 2)
+  await silentStep(h3, a3, 1, 3)
+  const dm = await h3.preStep(a3, 1, 4)
+  check('接线：水话不重置前先触发一次提醒', injected(dm).includes('进度提醒'))
+  await textStep(h3, a3, 1, 4, '好的')
+  const d5b = await h3.preStep(a3, 1, 5)
+  check('接线：被提醒后回水话不会把水话记成上次汇报', !injected(d5b).includes('上一次的汇报') && !injected(d5b).includes('好的'), injected(d5b).slice(0, 80))
+
+  // 水话不绕过硬拦截：连续沉默达 denyAfter 后，attempt 里只有水话仍应被拒绝。
+  const h4 = makeHarness()
+  apply(h4.ctx, { remindAfter: 100, denyAfter: 2, ignoreFillerText: true })
+  const a4 = makeAgent('s28d')
+  await silentStep(h4, a4, 1, 1)
+  await silentStep(h4, a4, 1, 2)
+  const id = 'filler-1'
+  h4.fire('agent/assistant-stream', { agent: a4, frame: { type: 'start', attemptId: id } })
+  h4.fire('agent/assistant-stream', { agent: a4, frame: { type: 'chunk', attemptId: id, chunk: { type: 'text-delta', index: 0, text: '好的' } } })
+  const denied = h4.guards.map((fn) => fn(toolExec(a4, 'run_code', { code: 'x' }))).find((v) => typeof v === 'string')
+  check('接线：水话不能绕过硬拦截', typeof denied === 'string' && denied.includes('汇报'), String(denied ?? '').slice(0, 40))
+
+  // 收尾守卫默认关闭：verifyGate 未开时不注册 turn-stopping 的守卫行为。
+  const events = [
+    { type: 'tool/call', seq: 1, data: { turn: 1, step: 1, callId: 'c1', name: 'run_code', arguments: '{"code":"write"}' } },
+    { type: 'tool/ptc-dispatch', seq: 2, data: { rootCallId: 'c1', parentCallId: 'c1', subCallId: 'c1:ptc:1', name: 'write', arguments: { file_path: 'src/a.js' }, isError: false } },
+    { type: 'tool/result', seq: 3, data: { turn: 1, step: 1, message: { toolCallId: 'c1', isError: false } } },
+  ]
+  const mkGuardAgent = (id) => { const a = makeAgent(id); a.session.snapshotEvents = () => events; return a }
+  const hOff = makeHarness()
+  apply(hOff.ctx, {})
+  const aOff = mkGuardAgent('s28e')
+  hOff.fire('agent/turn-stopping', { agent: aOff, turn: 1, signal: { aborted: false } })
+  check('接线：verifyGate 默认关闭，改完没验证不 steer', aOff.steered.length === 0, JSON.stringify(aOff.steered.map((m) => m.source?.kind)))
+
+  const hOn = makeHarness()
+  apply(hOn.ctx, { verifyGate: true })
+  const aOn = mkGuardAgent('s28f')
+  hOn.fire('agent/turn-stopping', { agent: aOn, turn: 1, signal: { aborted: false } })
+  const guardMsg = aOn.steered.find((m) => m.source?.kind === 'ck-turn-guard')
+  const guardText = (guardMsg?.content ?? []).map((c) => c.text ?? '').join('')
+  check('接线：verifyGate=true 时改完没验证会 steer 打回', guardMsg !== undefined && guardText.includes('收尾守卫'), guardText.slice(0, 60))
+  check('接线：打回消息点名改动的文件', guardText.includes('src/a.js'), guardText.slice(0, 120))
+
+  // 同一轮再次触发（steer 后模型多跑了一步，事件数增长）：第二次措辞更硬，第三次达到上限不再打回。
+  events.push({ type: 'tool/call', seq: 4, data: { turn: 1, step: 2, callId: 'c2', name: 'run_code', arguments: '{"code":"x"}' } })
+  events.push({ type: 'tool/result', seq: 5, data: { turn: 1, step: 2, message: { toolCallId: 'c2', isError: false } } })
+  hOn.fire('agent/turn-stopping', { agent: aOn, turn: 1, signal: { aborted: false } })
+  const guardMsgs = aOn.steered.filter((m) => m.source?.kind === 'ck-turn-guard')
+  const secondText = (guardMsgs[1]?.content ?? []).map((c) => c.text ?? '').join('')
+  check('接线：第二次打回措辞更硬（且总次数到上限 2）', guardMsgs.length === 2 && secondText.includes('第二次'), String(guardMsgs.length))
+  events.push({ type: 'tool/call', seq: 6, data: { turn: 1, step: 3, callId: 'c3', name: 'run_code', arguments: '{"code":"y"}' } })
+  events.push({ type: 'tool/result', seq: 7, data: { turn: 1, step: 3, message: { toolCallId: 'c3', isError: false } } })
+  hOn.fire('agent/turn-stopping', { agent: aOn, turn: 1, signal: { aborted: false } })
+  check('接线：超过每轮上限后不再 steer', aOn.steered.filter((m) => m.source?.kind === 'ck-turn-guard').length === 2, String(aOn.steered.length))
 }
 // ---- 输出 ----
 const failed = results.filter((r) => !r.ok)

@@ -37,6 +37,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { isSubstantiveReport } from './filler.js'
+import { createTurnGuard } from './turn-guard.js'
 
 /** Loader 行里的插件名，用于诊断。 */
 export const name = 'ck-progress'
@@ -62,6 +64,10 @@ const DEFAULTS = {
   extraInstructions: '思考时**必须**使用简体中文!',
   /** 清单有未完成项且连续多少步没有更新就提醒；0 表示关闭。 */
   todoRemindAfter: 5,
+  /** 短过渡语（「好的」「让我看看」等）不重置沉默计数；默认开启。 */
+  ignoreFillerText: true,
+  /** 轮次收尾守卫总开关：改完没验证、同一修法连错两次时打回；默认关闭。 */
+  verifyGate: false,
 }
 
 /** 这些工具即使模型沉默也放行，拦下来只会挡住必要交互。 */
@@ -295,6 +301,8 @@ export function apply(ctx, config) {
   const denialReason = String(setting('denialReason', DEFAULT_DENIAL_REASON))
   const extraInstructions = String(setting('extraInstructions', DEFAULTS.extraInstructions)).trim()
   const todoRemindAfter = Math.max(0, Math.trunc(setting('todoRemindAfter', DEFAULTS.todoRemindAfter)))
+  const ignoreFillerText = setting('ignoreFillerText', DEFAULTS.ignoreFillerText) !== false
+  const verifyGate = setting('verifyGate', DEFAULTS.verifyGate) === true
   // 防重复参数是内部常量：不从 Loader 行配置或根级 ck-config 读取，不占用用户配置项。
   const loopThresholds = [...LOOP_GUARD.thresholds]
   const loopThresholdSet = new Set(loopThresholds)
@@ -470,22 +478,28 @@ export function apply(ctx, config) {
    */
   const settleResponse = (state, attempt) => {
     const text = attempt.text.trim()
+    // 反水话（吸收自 dsh-whip-supervisor）：短过渡语（「好的」「让我看看」）
+    // 不算向用户汇报，不重置沉默计数、也不当作上一次汇报节选。
+    const substantive = ignoreFillerText ? isSubstantiveReport(text) : text !== ''
     if (state.pendingReport) {
-      if (text !== '') {
+      if (substantive) {
         state.lastReport = digestReport(text, excerptChars)
         // 只有文字、没有工具调用时，这一步之后本轮就要结束。
         state.awaitingContinuation = !attempt.toolCall
+      } else if (!attempt.toolCall) {
+        // 被提醒后只回了一句水话就停住：同样补一次继续，逼模型给真实汇报或继续干活。
+        state.awaitingContinuation = true
       }
       state.pendingReport = false
     }
-    if (text !== '') {
-      // 用户看到了文字：沉默清零，一段沉默结束。
+    if (substantive) {
+      // 用户看到了实质文字：沉默清零，一段沉默结束。
       state.silent = 0
       state.remindedAt = -1
       state.remindedInStreak = false
       return
     }
-    // 只有工具调用或什么都没写：算一步沉默。
+    // 只有工具调用、水话或什么都没写：算一步沉默。
     state.silent += 1
   }
 
@@ -735,9 +749,25 @@ export function apply(ctx, config) {
     if (EXEMPT_TOOLS.has(exec.name)) return undefined
     const state = states.get(exec.agent)
     if (state === undefined) return undefined
-    if (state.attempt.text.trim() !== '') return undefined
+    // 水话不算已经汇报：否则一句「好的」就能绕过硬拦截。
+    const spoke = ignoreFillerText ? isSubstantiveReport(state.attempt.text) : state.attempt.text.trim() !== ''
+    if (spoke) return undefined
     if (state.silent < denyAfter) return undefined
     return denialReason
+  })
+
+  // 轮次收尾守卫（吸收自 dsh-stack 的 st-loop）：默认关闭，verifyGate 为 true 才注册。
+  // 在 agent/turn-stopping 里读本轮日志：改完没验证、同一修法连错两次就 steer 打回。
+  createTurnGuard(ctx, {
+    verifyGate,
+    evidence: setting('evidence', true) !== false,
+    unstick: setting('unstick', true) !== false,
+    failStreak: setting('failStreak', 2),
+    maxSteersPerTurn: setting('maxSteersPerTurn', 2),
+    mutationTools: setting('mutationTools', ['write', 'edit']),
+    checkTools: setting('checkTools', ['bash', 'pwsh']),
+    documentationSuffixes: setting('documentationSuffixes', ['.md', '.mdx', '.txt', '.rst', '.adoc']),
+    includeSubagents,
   })
 
   // Agent 销毁时清掉状态。

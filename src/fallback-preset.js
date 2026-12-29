@@ -53,7 +53,7 @@ function ptcPresetFile(profileContext) {
  * 解析 YAML 并保留 !!js 表达式对象，供预设子行激活时由加载器求值。
  * @param {string} text - 官方 ptc.patch.yml 全文
  */
-function parsePtcYaml(text) {
+export function parsePtcYaml(text) {
   const yaml = loadYaml()
   const JsExprType = new yaml.Type('tag:yaml.org,2002:js', {
     kind: 'scalar',
@@ -64,9 +64,23 @@ function parsePtcYaml(text) {
   return yaml.load(text, { schema })
 }
 
-/** 解析 yaml 模块；优先 profile 可解析的 js-yaml。 */
-function loadYaml() {
+/**
+ * 解析 yaml 模块；优先 profile 可解析的 js-yaml。
+ * 候选基点依次是：本模块文件（生产环境插件位于 profile 的 node_modules 内，
+ * 模块链即可命中）；开发自测时源文件不在 profile 里，模块链解析不到，
+ * 补 profile 目录（环境变量 DSH_PROFILE_DIR 或 DSH_HOME/profiles/DSH_PROFILE）
+ * 作为解析基点。生产环境第一个候选即命中，不会走到环境变量分支。
+ */
+export function loadYaml() {
   const candidates = [import.meta.url, fileURLToPath(import.meta.url)]
+  const profileDir = process.env.DSH_PROFILE_DIR
+  const dshHome = process.env.DSH_HOME
+  const dshProfile = process.env.DSH_PROFILE
+  if (typeof profileDir === 'string' && profileDir !== '') {
+    candidates.push(path.join(profileDir, 'dsh-ck-mode-selftest.js'))
+  } else if (typeof dshHome === 'string' && dshHome !== '' && typeof dshProfile === 'string' && dshProfile !== '') {
+    candidates.push(path.join(dshHome, 'profiles', dshProfile, 'dsh-ck-mode-selftest.js'))
+  }
   for (const base of candidates) {
     try {
       return createRequire(base)('js-yaml')
