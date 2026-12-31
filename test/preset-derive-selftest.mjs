@@ -278,9 +278,67 @@ if (hasReal && yamlAvailable) {
     const warns = []
     const ctx = makeCtx('0.4.0-rc.1', undefined, async () => { throw new Error('registry boom') }, warns)
     const result = await ensureCkPreset(ctx, { loadPlugins: async () => ({ plugins: fixturePlugins(), source: 'file' }) })
-    check('ensure：其它注册错误告警并返回 registered:false',
+    check('ensure：CK 和 PTC 都注册失败时不谎报回退成功',
       result.registered === false && String(result.error).includes('registry boom') && warns.length === 1,
       JSON.stringify({ error: result.error, warns }))
+  }
+  for (const problem of ['注册拒绝', '挂载失败但返回注销函数', '宿主就绪后发现缺少服务', '诊断前卸载', 'PTC 也不可用']) {
+    const official = fixturePlugins()
+    const history = []
+    const warnings = []
+    let current
+    const ctx = makeCtx('0.4.0-rc.2', undefined, async (definition) => {
+      if (current) throw new Error(`Duplicate agent preset: ${definition.id}`)
+      const isCk = definition.plugins.some((r) => r.id === 'ck-progress')
+      history.push(`注册 ${definition.id} ${isCk ? 'CK' : 'PTC'}`)
+      if (isCk && problem === '注册拒绝') throw new Error(problem)
+      current = definition
+      return async () => { history.push(`注销 ${definition.id}`); current = undefined }
+    }, warnings)
+    ctx.agentPresets.resolve = async (id) => ({
+      id, broken: (problem === 'PTC 也不可用' || current?.plugins.some((r) => r.id === 'ck-progress')) ? problem : undefined,
+    })
+    let hostReady
+    const hostSettled = new Promise((resolve) => { hostReady = resolve })
+    if (problem === '宿主就绪后发现缺少服务' || problem === '诊断前卸载') {
+      const get = ctx.get
+      ctx.get = (n) => n === 'loader' ? { await: () => hostSettled } : get(n)
+      ctx.agentPresets.inspectCompositions = () => [{ id: 'ck' }]
+    }
+    const result = await ensureCkPreset(ctx, { loadPlugins: async () => ({ plugins: official }) })
+    if (problem === 'PTC 也不可用') {
+      check('ensure：PTC 激活也失败时保留错误并注销坏定义',
+        result.registered === false && result.error === problem && current === undefined
+        && warnings.some((warning) => warning.includes('PTC 回退失败')), JSON.stringify({ history, warnings }))
+      continue
+    }
+    if (problem === '诊断前卸载') {
+      await result.unregister?.()
+      hostReady()
+      await new Promise((resolve) => setImmediate(resolve))
+      check(`ensure：${problem}不会重新注册 PTC`, current === undefined && history.join(',') === '注册 ck CK,注销 ck', JSON.stringify(history))
+      continue
+    }
+    hostReady()
+    await new Promise((resolve) => setImmediate(resolve))
+    check(`ensure：${problem}时同 id 改用原样 PTC`,
+      current?.id === 'ck' && current?.name.includes('PTC 回退') && JSON.stringify(current.plugins) === JSON.stringify(official)
+      && history.at(-1) === '注册 ck PTC' && warnings.some((warning) => warning.includes(problem)), JSON.stringify({ history, warnings }))
+    await result.unregister?.()
+    check(`ensure：${problem}时卸载注销替代预设`, current === undefined, JSON.stringify(history))
+  }
+  if (yamlAvailable) {
+    const registered = []
+    const ctx = makeCtx('0.5.0', undefined, async (def) => { registered.push(def); return async () => {} }, [])
+    const presets = ctx.agentPresets
+    presets.readDocument = async function (id) {
+      if (this !== presets || id !== 'ptc') throw new Error('缺少 readDocument 接收者或 id 错误')
+      return { content: "- id: tool-registry-ptc\n  name: '@deepseek-ai/dsh-tool-registry-ptc'\n" }
+    }
+    const result = await ensureCkPreset(ctx)
+    check('ensure：新版不依赖安装路径也能从已注册的 PTC 回退',
+      result.fallback === true && result.source === 'readDocument' && registered[0]?.id === 'ck'
+      && registered[0]?.plugins[0]?.id === 'tool-registry-ptc', JSON.stringify({ result, registered }))
   }
   {
     const warns = []

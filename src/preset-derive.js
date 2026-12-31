@@ -18,8 +18,7 @@
  *      找不到 tool-registry-ptc 就追加到数组末尾。
  *   5. 其余官方行与字段原样保留（含 disabled/__jsExpr、group/isolate 等）。
  *
- * 版本门控：0.3.x / 0.4.x 范围内走派生；超范围（0.5.0+）由 ensureCkPreset 内部
- * 转用 fallback-preset.js 的 buildFallbackPresetDefinition 注册 PTC 原样回退预设。
+ * 版本超范围或 CK 预设无法激活时，用未改动的 PTC 清单注册同 id 的 ck 预设。
  *
  * @module dsh-ck-mode/preset-derive
  */
@@ -27,7 +26,6 @@
 import {
   ckSupported,
   readOfficialPtcPlugins,
-  buildFallbackPresetDefinition,
   loadYaml,
 } from './fallback-preset.js'
 import { CK_PERSONA_PREFIX } from './persona.js'
@@ -147,17 +145,17 @@ export function parsePresetYaml(text) {
  */
 export async function loadOfficialPtcPlugins(ctx) {
   const reasons = []
-  const readDocument = ctx?.agentPresets?.readDocument
-  if (typeof readDocument === 'function') {
+  const presets = ctx?.agentPresets
+  if (typeof presets?.readDocument === 'function') {
     try {
-      const doc = await readDocument('ptc')
+      const doc = await presets.readDocument('ptc')
       const content = typeof doc?.content === 'string' ? doc.content : undefined
       if (typeof content !== 'string' || content === '') {
         reasons.push('readDocument 未返回内容')
       } else {
         const parsed = parsePresetYaml(content)
-        if (Array.isArray(parsed)) return { plugins: parsed, source: 'readDocument' }
-        reasons.push(`readDocument 内容解析失败：${parsed?.error ?? '未知错误'}`)
+        if (Array.isArray(parsed) && parsed.length > 0) return { plugins: parsed, source: 'readDocument' }
+        reasons.push(`readDocument 内容不可用：${parsed?.error ?? '插件数组为空'}`)
       }
     } catch (error) {
       reasons.push(`readDocument 失败：${String(error?.message ?? error)}`)
@@ -190,17 +188,15 @@ async function registerPreset(ctx, definition, extra) {
     const message = String(error?.message ?? error)
     if (/Duplicate agent preset/i.test(message)) {
       // 已注册过（例如宿主重入）：视为已存在，不告警。
-      return { registered: true, ...extra, duplicate: true }
+      return { registered: true, duplicate: true }
     }
-    ctx?.logger?.warn?.(`ck-mode: 预设注册失败：${message}`)
     return { registered: false, error: message }
   }
 }
 
 /**
  * 确保 id 为 ck 的预设已注册。
- * 范围内（0.3.x / 0.4.x）：从官方 PTC 清单现场派生 CK 预设并注册；
- * 超范围：保持现有行为，注册 PTC 原样回退预设（buildFallbackPresetDefinition）。
+ * 范围内优先用 CK；超范围或 CK 不可用时，同一预设 id 改用 PTC。
  * @param {object} ctx - 插件上下文
  * @param {{ loadPlugins?: (ctx: object) => Promise<{ plugins: unknown[], source?: string } | { error: string }> }} [options]
  *        测试可注入自定义 loader 覆盖 loadOfficialPtcPlugins。
@@ -208,16 +204,6 @@ async function registerPreset(ctx, definition, extra) {
  */
 export async function ensureCkPreset(ctx, options = {}) {
   const profileContext = typeof ctx?.get === 'function' ? ctx.get('profileContext') : undefined
-  if (!ckSupported(profileContext?.runtimeVersion)) {
-    // 超范围：注册 PTC 原样回退预设，让历史 CK 会话仍能打开。
-    const built = buildFallbackPresetDefinition(profileContext)
-    if (built.definition === undefined) {
-      ctx?.logger?.warn?.(`ck-mode: 回退预设无法加载：${built.error}`)
-      return { registered: false, error: built.error }
-    }
-    return await registerPreset(ctx, built.definition, { fallback: true })
-  }
-  // 范围内：从官方 PTC 清单现场派生 CK 预设。
   let loaded
   try {
     loaded = typeof options.loadPlugins === 'function'
@@ -226,11 +212,77 @@ export async function ensureCkPreset(ctx, options = {}) {
   } catch (error) {
     loaded = { error: String(error?.message ?? error) }
   }
-  if (loaded === null || typeof loaded !== 'object' || !Array.isArray(loaded.plugins)) {
+  if (!Array.isArray(loaded?.plugins) || loaded.plugins.length === 0) {
     const message = loaded?.error ?? '官方 PTC 插件数组不可用'
-    ctx?.logger?.warn?.(`ck-mode: CK 预设派生失败：${message}`)
+    ctx?.logger?.warn?.(`ck-mode: 无法加载 PTC 清单：${message}`)
     return { registered: false, error: message }
   }
-  const plugins = deriveCkPlugins(loaded.plugins)
-  return await registerPreset(ctx, { ...CK_PRESET_META, plugins }, { source: loaded.source })
+
+  const registry = ctx.agentPresets
+  const loader = ctx.get?.('loader')
+  // register 返回注销函数不代表挂载成功。没有挂载时诊断不等宿主；
+  // 已挂载但仍等服务时，resolve 可能等整个 Loader，不能卡住宿主卸载。
+  const canCheckNow = () => typeof loader?.await !== 'function'
+    || registry.inspectCompositions?.().every(({ id }) => id !== CK_PRESET_META.id) === true
+  const brokenReason = async () => {
+    try {
+      return (await registry.resolve?.(CK_PRESET_META.id))?.broken
+    } catch (error) {
+      ctx?.logger?.warn?.(`ck-mode: 无法读取预设诊断：${String(error?.message ?? error)}`)
+    }
+  }
+  const usePtc = async (ckError, unregister) => {
+    await unregister?.()
+    let result = await registerPreset(ctx, {
+      ...CK_PRESET_META,
+      name: 'CK 模式（PTC 回退）',
+      description: '当前 CK 模式不可用，使用 PTC 继续原会话。',
+      plugins: loaded.plugins,
+    }, { fallback: true, source: loaded.source })
+    if (result.registered && !result.duplicate && canCheckNow()) {
+      const broken = await brokenReason()
+      if (broken) {
+        await result.unregister?.()
+        result = { registered: false, error: broken }
+      }
+    }
+    if (!result.registered) ctx?.logger?.warn?.(`ck-mode: PTC 回退失败：${result.error}${ckError ? `；CK 错误：${ckError}` : ''}`)
+    else if (ckError && !result.duplicate) ctx?.logger?.warn?.(`ck-mode: CK 预设不可用，已注册 PTC 回退：${ckError}`)
+    return result
+  }
+
+  if (!ckSupported(profileContext?.runtimeVersion)) return await usePtc()
+  let plugins
+  try {
+    plugins = deriveCkPlugins(loaded.plugins)
+  } catch (error) {
+    return await usePtc(String(error?.message ?? error))
+  }
+  const result = await registerPreset(ctx, { ...CK_PRESET_META, plugins }, { source: loaded.source })
+  if (!result.registered) return await usePtc(result.error)
+  if (result.duplicate || typeof registry.resolve !== 'function') return result
+  if (canCheckNow()) {
+    const broken = await brokenReason()
+    return broken ? await usePtc(broken, result.unregister) : result
+  }
+
+  let disposed = false
+  let replacement
+  // 宿主等完之后再查待注入项；卸载不等待这次检查，只等待已开始的替换。
+  void (async () => {
+    await loader.await()
+    if (disposed) return
+    const broken = await brokenReason()
+    if (broken && !disposed) await (replacement = usePtc(broken, result.unregister))
+  })().catch((error) => {
+    if (!disposed) ctx?.logger?.warn?.(`ck-mode: CK 预设检查失败：${String(error?.message ?? error)}`)
+  })
+  return {
+    ...result,
+    unregister: async () => {
+      disposed = true
+      const fallback = await replacement
+      await (replacement ? fallback?.unregister : result.unregister)?.()
+    },
+  }
 }
